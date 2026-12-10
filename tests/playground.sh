@@ -6,7 +6,9 @@
 #   tests/playground.sh [WORK]
 #
 # Needs Node 20 or later; PHP and WordPress come from npm (php-wasm and
-# Playground, pinned below). WORK (default: a new folder under $TMPDIR)
+# Playground, pinned below). With OPENSHEAF_JS set to a clone of
+# opensheaf-js (its packages installed), its WordPressStorage is tested
+# against the plugin too. WORK (default: a new folder under $TMPDIR)
 # holds the data folder, the passwords made, and the server's log.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,7 +20,7 @@ mkdir -p "$work/data" "$work/out" "$work/tmp"
 npx --yes "@php-wasm/cli@$version" -v >/dev/null
 OPENSHEAF_TEST_TMP="$work/tmp" npx --yes "@php-wasm/cli@$version" "$here/tests/run.php"
 
-npx --yes "@wp-playground/cli@$version" server --port "$port" --php 8.3 \
+npx --yes "@wp-playground/cli@$version" server --port "$port" --php 8.3 --workers "${WORKERS:-1}" \
   --blueprint "$here/tests/playground/blueprint.json" \
   --mount="$here:/wordpress/wp-content/plugins/opensheaf" \
   --mount="$work/data:/opensheaf-data" --mount="$work/out:/out" \

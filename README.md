@@ -13,8 +13,9 @@ of the specification's repository; the work is tracked in
 [opensheaf.github.io#82](https://github.com/opensheaf/opensheaf.github.io/issues/82).
 
 **State:** first phase, not released. The plugin serves an archive and
-takes operations through its routes; the Manager's side
-(`WordPressStorage` in opensheaf-js, connecting a site) is not written yet.
+takes operations through its routes; opensheaf-js writes through them
+(`WordPressStorage`, chapter 51 of opensheaf-js). Connecting a site from
+the Manager, and the self-check, are not written yet.
 
 ## What it does
 
@@ -73,7 +74,9 @@ runs `tests/run.php` (paths, the store, the handler; no WordPress) and
 then `tests/integration.mjs` against WordPress in
 [WordPress Playground](https://wordpress.github.io/wordpress-playground/),
 with the plugin mounted. It needs only Node; PHP and WordPress come from
-npm.
+npm. With `OPENSHEAF_JS` set to a clone of opensheaf-js (after `npm ci`
+there), `WordPressStorage` is tested against the plugin too; `WORKERS`
+sets Playground's PHP workers (1 by default).
 
 ## Licence
 

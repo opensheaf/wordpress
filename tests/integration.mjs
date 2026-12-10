@@ -164,3 +164,49 @@ test('paths out of the archive are not found', async () => {
     assert.doesNotMatch(await r.text(), /DB_PASSWORD|DB_NAME/, p);
   }
 });
+
+// WordPressStorage of opensheaf-js against the plugin itself, when
+// OPENSHEAF_JS names a clone of opensheaf-js (with its packages installed).
+const js = process.env.OPENSHEAF_JS;
+test('WordPressStorage of opensheaf-js writes through the plugin', { skip: !js && 'OPENSHEAF_JS not set' }, async () => {
+  const { WordPress, WordPressStorage, OperationConflict, oneOperation } = await import(`${js}/core/wordpress.js`);
+  const [login, password] = creds.manager.split(':');
+  const wordpress = new WordPress({ api: `${site}/wp-json/opensheaf/v1/`, login, password });
+  const s = await WordPressStorage.open(wordpress);
+  const enc = (t) => new TextEncoder().encode(t);
+  const big = randomBytes(700_000);
+  await s.write('.stage/v1/content/paper.pdf', big);
+  await s.write('.stage/v1/content/object.json', enc('{}'));
+  await s.write('.stage/v1/inventory.json', enc('{"id":"sheaf:p:jane","head":"v1"}'));
+  await s.rename('.stage/v1', 'ocfl/jane/p/v1');
+  await s.write('ocfl/jane/p/0=ocfl_object_1.1', enc('ocfl_object_1.1\n'));
+  await s.write('ocfl/jane/p/inventory.json', enc('{"id":"sheaf:p:jane","head":"v1"}'));
+  await s.write('ocfl/jane/p/extensions/opensheaf-witnesses/v1/signature-k.json', enc('{}'));
+  await s.rename('opensheaf.json', 'opensheaf.json.old');
+  await s.write('opensheaf.json', enc('{"storageRoot":"ocfl","v":"js"}\n'));
+  const done = await s.commit('a version');
+  assert.equal(done.changed, 8);
+
+  const pdf = await fetch(`${site}/archive/ocfl/jane/p/v1/content/paper.pdf`);
+  assert.equal(sha256(Buffer.from(await pdf.arrayBuffer())), sha256(big));
+  assert.match(pdf.headers.get('cache-control'), /immutable/);
+  assert.doesNotMatch((await fetch(`${site}/archive/ocfl/jane/p/inventory.json`)).headers.get('cache-control'), /immutable/);
+  const fresh = await WordPressStorage.open(wordpress);
+  assert.equal(await fresh.kind('ocfl/jane/p/v1'), 'dir');
+  assert.equal(new TextDecoder().decode(await fresh.read('opensheaf.json.old')), '{"storageRoot":"ocfl"}\n');
+
+  // Another page writes meanwhile: refused, then run again.
+  await s.write('z.txt', enc('z'));
+  await fresh.write('y.txt', enc(`y ${Date.now()}`));
+  assert.ok(await fresh.commit('y'));
+  await assert.rejects(s.commit('z'), OperationConflict);
+  let runs = 0;
+  const again = await oneOperation(wordpress, async (st) => {
+    runs++;
+    await st.write('z.txt', enc(`z beside ${await st.kind('y.txt')}`));
+    return { message: 'z' };
+  });
+  assert.equal(runs, 1);
+  assert.equal(again.attempts, 1);
+  assert.equal(await (await fetch(`${site}/archive/z.txt`)).text(), 'z beside file');
+});
