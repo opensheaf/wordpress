@@ -1,0 +1,200 @@
+<?php
+/**
+ * The storage routes (drafts/wordpress.md, section 6.2), under
+ * /wp-json/opensheaf/v1/:
+ *
+ *   GET    archive           the files, with sizes, SHA-256 and the revision
+ *   GET    file?path=P       the bytes of a file
+ *   POST   upload            pieces of files for an operation (JSON, base64)
+ *   DELETE upload/<op>       drop the files staged for an operation
+ *   POST   apply             apply an operation whole
+ *
+ * Every route needs the capability `opensheaf_manage`.
+ */
+
+defined( 'ABSPATH' ) || exit;
+
+class Opensheaf_Rest {
+
+	const NS = 'opensheaf/v1';
+
+	/** @var Opensheaf_Plugin */
+	private $plugin;
+
+	public function __construct( Opensheaf_Plugin $plugin ) {
+		$this->plugin = $plugin;
+		add_action( 'rest_api_init', array( $this, 'routes' ) );
+		add_filter( 'rest_pre_serve_request', array( $this, 'serve_bytes' ), 20, 4 );
+	}
+
+	public function routes() {
+		$can = array( $this, 'can' );
+		register_rest_route(
+			self::NS,
+			'/archive',
+			array(
+				'methods'             => 'GET',
+				'callback'            => array( $this, 'archive' ),
+				'permission_callback' => $can,
+			)
+		);
+		register_rest_route(
+			self::NS,
+			'/file',
+			array(
+				'methods'             => 'GET',
+				'callback'            => array( $this, 'file' ),
+				'permission_callback' => $can,
+				'args'                => array( 'path' => array( 'required' => true, 'type' => 'string' ) ),
+			)
+		);
+		register_rest_route(
+			self::NS,
+			'/upload',
+			array(
+				'methods'             => 'POST',
+				'callback'            => array( $this, 'upload' ),
+				'permission_callback' => $can,
+			)
+		);
+		register_rest_route(
+			self::NS,
+			'/upload/(?P<op>[A-Za-z0-9_-]{8,64})',
+			array(
+				'methods'             => 'DELETE',
+				'callback'            => array( $this, 'discard' ),
+				'permission_callback' => $can,
+			)
+		);
+		register_rest_route(
+			self::NS,
+			'/apply',
+			array(
+				'methods'             => 'POST',
+				'callback'            => array( $this, 'apply' ),
+				'permission_callback' => $can,
+			)
+		);
+	}
+
+	public function can() {
+		return current_user_can( Opensheaf_Plugin::CAP );
+	}
+
+	private function store() {
+		$store = $this->plugin->store();
+		if ( ! $store->ready() ) {
+			throw new Opensheaf_Error( 'the archive folder is not set up; see Settings, OpenSheaf', 503, 'opensheaf_not_ready' );
+		}
+		return $store;
+	}
+
+	private static function fail( Opensheaf_Error $e ) {
+		return new WP_Error( $e->error_code, $e->getMessage(), array( 'status' => $e->status ) );
+	}
+
+	public function archive() {
+		try {
+			$store = $this->store();
+			$store->recover();
+			return rest_ensure_response(
+				array(
+					'revision'    => $store->revision(),
+					'base'        => $this->plugin->public_url(),
+					'storageRoot' => $store->storage_root(),
+					'maxPiece'    => self::max_piece(),
+					'files'       => $store->listing(),
+				)
+			);
+		} catch ( Opensheaf_Error $e ) {
+			return self::fail( $e );
+		}
+	}
+
+	/**
+	 * The bytes of a file are sent by serve_bytes(), after WordPress has
+	 * sent its own headers (CORS among them).
+	 */
+	public function file( WP_REST_Request $request ) {
+		try {
+			$path = Opensheaf_Paths::check( $request->get_param( 'path' ) );
+			$full = $this->store()->file( $path );
+		} catch ( Opensheaf_Error $e ) {
+			return self::fail( $e );
+		}
+		if ( null === $full ) {
+			return new WP_Error( 'opensheaf_not_found', 'no such file', array( 'status' => 404 ) );
+		}
+		$response = new Opensheaf_Bytes_Response( null, 200 );
+		$response->header( 'Content-Type', 'application/octet-stream' );
+		$response->header( 'Content-Length', (string) filesize( $full ) );
+		$response->header( 'X-Content-Type-Options', 'nosniff' );
+		$response->header( 'Content-Security-Policy', 'sandbox' );
+		$response->header( 'Cache-Control', 'no-store' );
+		$response->file = $full;
+		return $response;
+	}
+
+	public function serve_bytes( $served, $result, $request, $server ) {
+		if ( $served || ! ( $result instanceof Opensheaf_Bytes_Response ) || ! $result->file ) {
+			return $served;
+		}
+		while ( ob_get_level() > 0 ) {
+			@ob_end_clean();
+		}
+		readfile( $result->file );
+		return true;
+	}
+
+	public function upload( WP_REST_Request $request ) {
+		$body = $request->get_json_params();
+		try {
+			if ( ! is_array( $body ) || ! isset( $body['op'], $body['pieces'] ) ) {
+				throw new Opensheaf_Error( 'an upload needs op and pieces', 400, 'opensheaf_bad_upload' );
+			}
+			$sizes = $this->store()->upload( $body['op'], $body['pieces'] );
+			return rest_ensure_response( array( 'sizes' => (object) $sizes ) );
+		} catch ( Opensheaf_Error $e ) {
+			return self::fail( $e );
+		}
+	}
+
+	public function discard( WP_REST_Request $request ) {
+		try {
+			$this->store()->discard( $request->get_param( 'op' ) );
+			return rest_ensure_response( array( 'discarded' => true ) );
+		} catch ( Opensheaf_Error $e ) {
+			return self::fail( $e );
+		}
+	}
+
+	public function apply( WP_REST_Request $request ) {
+		try {
+			$result = $this->store()->apply( $request->get_json_params() );
+			do_action( 'opensheaf_applied', $result );
+			return rest_ensure_response( $result );
+		} catch ( Opensheaf_Error $e ) {
+			return self::fail( $e );
+		}
+	}
+
+	/**
+	 * The largest piece of a file, in bytes before base64, that a request
+	 * can carry here: a third below post_max_size, for base64 and JSON.
+	 */
+	public static function max_piece() {
+		$post = wp_convert_hr_to_bytes( (string) ini_get( 'post_max_size' ) );
+		if ( $post <= 0 ) {
+			$post = 8 << 20;
+		}
+		return (int) max( 64 << 10, min( 16 << 20, floor( $post * 0.7 * 3 / 4 ) ) );
+	}
+}
+
+/**
+ * An answer whose body is the bytes of a file, sent by serve_bytes().
+ */
+class Opensheaf_Bytes_Response extends WP_REST_Response {
+	/** @var string|null */
+	public $file = null;
+}

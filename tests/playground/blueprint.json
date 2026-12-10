@@ -1,0 +1,7 @@
+{
+  "steps": [
+    { "step": "activatePlugin", "pluginPath": "opensheaf/opensheaf.php" },
+    { "step": "setSiteOptions", "options": { "permalink_structure": "/%postname%/" } },
+    { "step": "runPHP", "code": "<?php require '/wordpress/wp-load.php'; $id = wp_create_user('manager', wp_generate_password(24), 'manager@example.invalid'); $u = new WP_User($id); $u->set_role('opensheaf_manager'); list($pw) = WP_Application_Passwords::create_new_application_password($id, array('name' => 'OpenSheaf Manager', 'app_id' => '5d1c3f8a-0b7e-4c52-9a61-0f3e2b8d4c17')); $a = get_user_by('login', 'admin'); list($apw) = WP_Application_Passwords::create_new_application_password($a->ID, array('name' => 'Other')); list($mpw) = WP_Application_Passwords::create_new_application_password($a->ID, array('name' => 'Manager as admin', 'app_id' => '5d1c3f8a-0b7e-4c52-9a61-0f3e2b8d4c17')); file_put_contents('/out/creds.json', json_encode(array('manager' => 'manager:' . $pw, 'admin' => 'admin:' . $apw, 'adminManager' => 'admin:' . $mpw)));" }
+  ]
+}

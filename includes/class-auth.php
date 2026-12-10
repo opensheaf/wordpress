@@ -1,0 +1,159 @@
+<?php
+/**
+ * Who may write the archive (drafts/wordpress.md, section 5.2).
+ *
+ * - The capability `opensheaf_manage`, held by administrators and by the
+ *   role `opensheaf_manager`, made for the user the Manager writes as.
+ * - An application password carries every capability of its user, on
+ *   every REST route and over XML-RPC. One made for the Manager (its
+ *   app_id is MANAGER_APP_ID), and any held by a user whose only role is
+ *   `opensheaf_manager`, is accepted on the plugin's routes only, and on
+ *   the routes the Manager needs to find and revoke its own password.
+ * - The plugin's routes answer cross-origin requests from the Manager's
+ *   origin only. WordPress answers every other route for any origin; the
+ *   password, not CORS, is what protects them.
+ */
+
+defined( 'ABSPATH' ) || exit;
+
+class Opensheaf_Auth {
+
+	/** The app_id the Manager gives to authorize-application.php. */
+	const MANAGER_APP_ID = '5d1c3f8a-0b7e-4c52-9a61-0f3e2b8d4c17';
+
+	/** @var Opensheaf_Plugin */
+	private $plugin;
+
+	public function __construct( Opensheaf_Plugin $plugin ) {
+		$this->plugin = $plugin;
+		add_action( 'wp_authenticate_application_password_errors', array( $this, 'password_errors' ), 10, 3 );
+		add_filter( 'rest_authentication_errors', array( $this, 'rest_errors' ), 99 );
+		add_filter( 'rest_pre_serve_request', array( $this, 'cors' ), 11, 4 );
+	}
+
+	public static function add_roles() {
+		add_role(
+			Opensheaf_Plugin::ROLE,
+			'OpenSheaf Manager',
+			array(
+				'read'                 => true,
+				Opensheaf_Plugin::CAP  => true,
+			)
+		);
+		$admin = get_role( 'administrator' );
+		if ( $admin ) {
+			$admin->add_cap( Opensheaf_Plugin::CAP );
+		}
+	}
+
+	public static function remove_roles() {
+		remove_role( Opensheaf_Plugin::ROLE );
+		$admin = get_role( 'administrator' );
+		if ( $admin ) {
+			$admin->remove_cap( Opensheaf_Plugin::CAP );
+		}
+	}
+
+	/**
+	 * Whether a user, with the application password it used (if any), is
+	 * kept to the plugin's routes.
+	 */
+	private function confined( $user, $uuid ) {
+		if ( ! ( $user instanceof WP_User ) || ! $user->exists() ) {
+			return false;
+		}
+		$roles = (array) $user->roles;
+		if ( array( Opensheaf_Plugin::ROLE ) === array_values( $roles ) ) {
+			return true;
+		}
+		if ( $uuid && class_exists( 'WP_Application_Passwords' ) ) {
+			return $this->confined_item( $user, WP_Application_Passwords::get_user_application_password( $user->ID, $uuid ) );
+		}
+		return false;
+	}
+
+	private function confined_item( $user, $item ) {
+		if ( ! ( $user instanceof WP_User ) ) {
+			return false;
+		}
+		if ( array( Opensheaf_Plugin::ROLE ) === array_values( (array) $user->roles ) ) {
+			return true;
+		}
+		return is_array( $item ) && isset( $item['app_id'] ) && self::MANAGER_APP_ID === $item['app_id'];
+	}
+
+	private static function route() {
+		global $wp;
+		if ( isset( $wp->query_vars['rest_route'] ) ) {
+			return '/' . ltrim( (string) $wp->query_vars['rest_route'], '/' );
+		}
+		if ( isset( $_GET['rest_route'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification
+			return '/' . ltrim( sanitize_text_field( wp_unslash( $_GET['rest_route'] ) ), '/' ); // phpcs:ignore WordPress.Security.NonceVerification
+		}
+		$uri    = isset( $_SERVER['REQUEST_URI'] ) ? (string) wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
+		$path   = (string) wp_parse_url( $uri, PHP_URL_PATH );
+		$prefix = (string) wp_parse_url( get_rest_url(), PHP_URL_PATH );
+		return 0 === strpos( $path, $prefix ) ? '/' . ltrim( substr( $path, strlen( $prefix ) ), '/' ) : $path;
+	}
+
+	private static function allowed_route( $route, $method ) {
+		if ( 0 === strpos( $route, '/' . Opensheaf_Rest::NS . '/' ) ) {
+			return true;
+		}
+		// Finding its own password, and revoking it at sign-out.
+		if ( 'GET' === $method && '/wp/v2/users/me/application-passwords/introspect' === $route ) {
+			return true;
+		}
+		return 'DELETE' === $method
+			&& preg_match( '#^/wp/v2/users/me/application-passwords/[0-9a-f-]{36}$#', $route );
+	}
+
+	public function rest_errors( $errors ) {
+		if ( is_wp_error( $errors ) || ! function_exists( 'rest_get_authenticated_app_password' ) ) {
+			return $errors;
+		}
+		// The user is found only when first asked for, and the password
+		// used is known only then.
+		$user = wp_get_current_user();
+		$uuid = rest_get_authenticated_app_password();
+		if ( ! $uuid ) {
+			return $errors;
+		}
+		$method = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : 'GET';
+		if ( $this->confined( $user, $uuid ) && ! self::allowed_route( self::route(), $method ) ) {
+			return new WP_Error( 'opensheaf_confined', 'This application password is accepted on the routes of OpenSheaf only.', array( 'status' => 403 ) );
+		}
+		return $errors;
+	}
+
+	/**
+	 * Refuse a confined password where it is checked, before WordPress
+	 * accepts it: over XML-RPC always, and on REST routes other than the
+	 * plugin's. rest_errors() checks again once the route is known.
+	 */
+	public function password_errors( $error, $user, $item ) {
+		if ( ! $this->confined_item( $user, $item ) ) {
+			return;
+		}
+		if ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) {
+			$error->add( 'opensheaf_confined', 'This application password is accepted on the routes of OpenSheaf only.' );
+			return;
+		}
+		$method = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : 'GET';
+		if ( ! self::allowed_route( self::route(), $method ) ) {
+			$error->add( 'opensheaf_confined', 'This application password is accepted on the routes of OpenSheaf only.' );
+		}
+	}
+
+	public function cors( $served, $result, $request, $server ) {
+		if ( ! ( $request instanceof WP_REST_Request ) || 0 !== strpos( $request->get_route(), '/' . Opensheaf_Rest::NS . '/' ) ) {
+			return $served;
+		}
+		$origin = get_http_origin();
+		if ( $origin && ! in_array( $origin, $this->plugin->manager_origins(), true ) ) {
+			header_remove( 'Access-Control-Allow-Origin' );
+			header_remove( 'Access-Control-Allow-Credentials' );
+		}
+		return $served;
+	}
+}

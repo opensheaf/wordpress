@@ -1,0 +1,166 @@
+// End-to-end tests against a running WordPress with the plugin active
+// (tests/playground.sh starts one in WordPress Playground).
+//
+//   node tests/integration.mjs http://127.0.0.1:9481 creds.json
+//
+// creds.json: { manager, admin, adminManager }, each "login:password",
+// application passwords of: the user with the role opensheaf_manager (made
+// for the Manager), an administrator's for another application, and an
+// administrator's made for the Manager.
+
+import { readFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+const [site, credsFile] = process.argv.slice(2);
+const creds = JSON.parse(readFileSync(credsFile, 'utf8'));
+const MANAGER = 'https://manager.opensheaf.org';
+const api = (route) => `${site}/wp-json/opensheaf/v1/${route}`;
+const auth = (who) => ({ authorization: 'Basic ' + Buffer.from(creds[who]).toString('base64') });
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+
+async function json(r) {
+  const text = await r.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`not JSON (${r.status}): ${text.slice(0, 300)}`);
+  }
+}
+
+async function archive(who = 'manager') {
+  const r = await fetch(api('archive'), { headers: auth(who) });
+  assert.equal(r.status, 200, JSON.stringify(await r.clone().json().catch(() => null)));
+  return json(r);
+}
+
+// Upload files in pieces and apply them, as WordPressStorage does.
+async function put(files, { remove = [], headers = {}, base = null, piece = 1 << 20 } = {}) {
+  const now = await archive();
+  const op = 'op' + randomBytes(8).toString('hex');
+  const write = [];
+  for (const [path, text] of Object.entries(files)) {
+    const bytes = Buffer.from(text);
+    for (let offset = 0; offset < Math.max(1, bytes.length); offset += piece) {
+      const r = await fetch(api('upload'), {
+        method: 'POST',
+        headers: { ...auth('manager'), 'content-type': 'application/json' },
+        body: JSON.stringify({ op, pieces: [{ path, offset, data: bytes.subarray(offset, offset + piece).toString('base64') }] }),
+      });
+      assert.equal(r.status, 200, JSON.stringify(await json(r)));
+    }
+    write.push({ path, size: bytes.length, sha256: sha256(bytes) });
+  }
+  const r = await fetch(api('apply'), {
+    method: 'POST',
+    headers: { ...auth('manager'), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: op, base: base ?? now.revision, write, order: Object.keys(files), remove, headers }),
+  });
+  return { status: r.status, body: await json(r) };
+}
+
+test('the routes need the capability', async () => {
+  assert.equal((await fetch(api('archive'))).status, 401);
+  const a = await archive('admin');
+  assert.equal(typeof a.revision, 'number');
+  assert.equal(a.base, `${site}/archive/`);
+});
+
+test('the Manager\'s passwords are kept to the plugin\'s routes', async () => {
+  for (const who of ['manager', 'adminManager']) {
+    const r = await fetch(`${site}/wp-json/wp/v2/users/me?context=edit`, { headers: auth(who) });
+    assert.ok([401, 403].includes(r.status), `${who}: ${r.status}`);
+    // Refused as the password is checked: WordPress then answers as to
+    // no login at all.
+    assert.ok(['opensheaf_confined', 'rest_not_logged_in'].includes((await json(r)).code));
+    const p = await fetch(`${site}/wp-json/wp/v2/posts`, { method: 'POST', headers: { ...auth(who), 'content-type': 'application/json' }, body: '{"title":"x"}' });
+    assert.ok([401, 403].includes(p.status), `${who}: ${p.status}`);
+    const x = await fetch(`${site}/xmlrpc.php`, { method: 'POST', headers: { 'content-type': 'text/xml' },
+      body: `<?xml version="1.0"?><methodCall><methodName>wp.getProfile</methodName><params><param><value>0</value></param><param><value>${creds[who].split(':')[0]}</value></param><param><value>${creds[who].split(':')[1]}</value></param></params></methodCall>` });
+    assert.match(await x.text(), /faultCode/, `${who}: XML-RPC`);
+  }
+  // Finding its own password is allowed.
+  const i = await fetch(`${site}/wp-json/wp/v2/users/me/application-passwords/introspect`, { headers: auth('manager') });
+  assert.equal(i.status, 200);
+  // Another application's password of an administrator is not confined.
+  assert.equal((await fetch(`${site}/wp-json/wp/v2/users/me`, { headers: auth('admin') })).status, 200);
+});
+
+test('CORS: the plugin\'s routes answer the Manager\'s origin only', async () => {
+  const ok = await fetch(api('archive'), { headers: { ...auth('manager'), origin: MANAGER } });
+  assert.equal(ok.headers.get('access-control-allow-origin'), MANAGER);
+  const no = await fetch(api('archive'), { headers: { ...auth('manager'), origin: 'https://evil.example' } });
+  assert.equal(no.headers.get('access-control-allow-origin'), null);
+});
+
+test('an operation is applied, then served byte for byte', async () => {
+  const files = {
+    'opensheaf.json': '{"storageRoot":"ocfl"}\n',
+    'ocfl/0=ocfl_1.1': 'ocfl_1.1\n',
+    'ocfl/ab/sheaf%3aabc/v1/content/run.php': '<?php echo "ran";',
+    'ocfl/ab/sheaf%3aabc/v1/content/.htaccess': 'Deny from all\n',
+    'ocfl/ab/sheaf%3aabc/v1/content/fig.png': '\x89PNG not really',
+    'ocfl/ab/sheaf%3aabc/v1/content/page.html': '<script>document.cookie</script>',
+    'papers/p/index.html': '<h1>p</h1>',
+  };
+  const r = await put(files, { headers: { 'papers/p/index.html': { link: '<https://e.org/x>; rel="cite-as"' } } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+
+  const listed = await archive();
+  assert.equal(listed.storageRoot, 'ocfl');
+  for (const [path, text] of Object.entries(files)) {
+    const f = listed.files.find((x) => x.path === path);
+    assert.equal(f?.sha256, sha256(Buffer.from(text)), path);
+    const url = `${site}/archive/` + path.split('/').map(encodeURIComponent).join('/');
+    const g = await fetch(url, { credentials: 'omit' });
+    assert.equal(g.status, 200, url);
+    assert.equal(sha256(Buffer.from(await g.arrayBuffer())), sha256(Buffer.from(text)), path);
+    assert.equal(g.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(g.headers.get('access-control-allow-origin'), '*');
+    assert.equal(g.headers.get('content-security-policy'), path.startsWith('ocfl/') ? 'sandbox' : 'sandbox allow-scripts', path);
+  }
+  const page = await fetch(`${site}/archive/papers/p/`);
+  assert.equal(page.headers.get('link'), '<https://e.org/x>; rel="cite-as"');
+  const php = await fetch(`${site}/archive/ocfl/ab/sheaf%253aabc/v1/content/run.php`);
+  assert.equal(php.headers.get('content-type'), 'application/octet-stream');
+  assert.equal(await php.text(), '<?php echo "ran";');
+  const range = await fetch(`${site}/archive/ocfl/0=ocfl_1.1`, { headers: { range: 'bytes=0-3' } });
+  assert.equal(range.status, 206);
+  assert.equal(await range.text(), 'ocfl');
+  const slash = await fetch(`${site}/archive/papers/p`, { redirect: 'manual' });
+  assert.equal(slash.status, 301);
+
+  // The REST route gives the same bytes.
+  const b = await fetch(api('file?path=' + encodeURIComponent('ocfl/ab/sheaf%3aabc/v1/content/run.php')), { headers: auth('manager') });
+  assert.equal(b.status, 200);
+  assert.equal(await b.text(), '<?php echo "ran";');
+});
+
+test('an operation on an old revision is refused', async () => {
+  const { revision } = await archive();
+  const r = await put({ 'x.txt': 'x' }, { base: revision - 1 });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.code, 'opensheaf_conflict');
+});
+
+test('a file in pieces, and a removal', async () => {
+  const big = randomBytes(300_000).toString('hex');
+  const up = await put({ 'big.txt': big }, { piece: 100_000 });
+  assert.equal(up.status, 200, JSON.stringify(up.body));
+  const g = await fetch(`${site}/archive/big.txt`);
+  assert.equal(sha256(Buffer.from(await g.arrayBuffer())), sha256(Buffer.from(big)));
+  assert.equal((await put({ 'y.txt': 'y' }, { remove: ['big.txt'] })).status, 200);
+  assert.equal((await fetch(`${site}/archive/big.txt`)).status, 404);
+});
+
+test('paths out of the archive are not found', async () => {
+  // fetch() resolves a literal ../ itself; the encoded forms reach the site.
+  for (const p of ['%2e%2e/wp-config.php', '%2E%2E/%2e%2e/wp-config.php', 'ocfl%2f0=ocfl_1.1', 'ocfl%5c0=ocfl_1.1']) {
+    // The server may resolve %2e%2e itself, and the request then never
+    // reaches the archive; what matters is that the archive serves nothing.
+    const r = await fetch(`${site}/archive/${p}`, { redirect: 'manual' });
+    assert.ok(r.status !== 200 || r.headers.get('content-security-policy') === null, p);
+    assert.doesNotMatch(await r.text(), /DB_PASSWORD|DB_NAME/, p);
+  }
+});
