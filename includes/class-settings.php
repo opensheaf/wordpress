@@ -128,7 +128,8 @@ class Opensheaf_Settings {
 			'opensheaf_path'     => defined( 'OPENSHEAF_PATH' ),
 			'opensheaf_manager'  => defined( 'OPENSHEAF_MANAGER' ),
 		);
-		$connect = add_query_arg( 'wordpress', rawurlencode( get_rest_url( null, Opensheaf_Rest::NS . '/' ) ), $plugin->manager_origins()[0] . '/' );
+		// The Manager finds the plugin's routes from the site's address.
+		$connect = add_query_arg( 'wordpress', rawurlencode( home_url( '/' ) ), $plugin->manager_origins()[0] . '/' );
 		?>
 		<div class="wrap">
 			<h1>OpenSheaf</h1>
@@ -146,7 +147,7 @@ class Opensheaf_Settings {
 			</table>
 
 			<h2>Writing the archive</h2>
-			<p>The Manager writes as a user of its own, with the role <em>OpenSheaf Manager</em>, through an application password made for it. Make such a user, log in as it, then
+			<p>The Manager writes as a user of its own, with the role <em>OpenSheaf Manager</em>, through an application password made for it. Make such a user (Users, Add New, role OpenSheaf Manager), log in to this site as it, then
 				<a class="button" href="<?php echo esc_url( $connect ); ?>">connect the Manager</a>.</p>
 
 			<form method="post" action="options.php">
