@@ -177,7 +177,7 @@ class Opensheaf_Store {
 			return $full;
 		}
 		foreach ( explode( '/', $path ) as $segment ) {
-			$full .= '/' . $segment;
+			$full .= '/' . Opensheaf_Paths::encode( $segment );
 			if ( is_link( $full ) ) {
 				throw new Opensheaf_Error( 'a symbolic link on the way: ' . Opensheaf_Paths::shown( $path ), 404, 'opensheaf_link' );
 			}
@@ -198,6 +198,7 @@ class Opensheaf_Store {
 			return is_dir( $dir );
 		}
 		foreach ( explode( '/', $path ) as $segment ) {
+			$segment = Opensheaf_Paths::encode( $segment );
 			if ( ! in_array( $segment, $this->names( $dir ), true ) ) {
 				return false;
 			}
@@ -339,8 +340,16 @@ class Opensheaf_Store {
 			if ( '.' === $name || '..' === $name ) {
 				continue;
 			}
-			$full = $dir . '/' . $name;
-			$path = '' === $prefix ? $name : $prefix . '/' . $name;
+			$full    = $dir . '/' . $name;
+			$segment = Opensheaf_Paths::decode( $name );
+			if ( null === $segment ) {
+				// Not written by the plugin: not part of the archive.
+				if ( $strict ) {
+					throw new Opensheaf_Error( 'a name the plugin does not write: ' . Opensheaf_Paths::shown( $name ), 409, 'opensheaf_not_staged' );
+				}
+				continue;
+			}
+			$path = '' === $prefix ? $segment : $prefix . '/' . $segment;
 			if ( is_link( $full ) ) {
 				if ( $strict ) {
 					throw new Opensheaf_Error( 'a symbolic link: ' . Opensheaf_Paths::shown( $path ), 404, 'opensheaf_link' );
@@ -449,7 +458,7 @@ class Opensheaf_Store {
 			}
 			foreach ( array_keys( $sizes ) as $path ) {
 				$path = (string) $path;
-				$full = $base . '/' . $path;
+				$full = $base . '/' . Opensheaf_Paths::disk( $path );
 				clearstatcache( true, $full );
 				$sizes[ $path ] = filesize( $full );
 			}
@@ -470,6 +479,11 @@ class Opensheaf_Store {
 			throw new Opensheaf_Error( 'a path too long or too deep: ' . Opensheaf_Paths::shown( substr( $path, 0, 200 ) ), 400, 'opensheaf_bad_path' );
 		}
 		Opensheaf_Paths::check_written( $path );
+		foreach ( explode( '/', $path ) as $segment ) {
+			if ( strlen( Opensheaf_Paths::encode( $segment ) ) > 255 ) {
+				throw new Opensheaf_Error( 'a name too long for the disk: ' . Opensheaf_Paths::shown( substr( $segment, 0, 200 ) ), 400, 'opensheaf_bad_path' );
+			}
+		}
 		if ( strlen( $piece['data'] ) > 4 * ceil( $this->limits['max_piece'] / 3 ) ) {
 			throw new Opensheaf_Error( 'a piece larger than ' . $this->limits['max_piece'] . ' bytes: ' . Opensheaf_Paths::shown( $path ), 413, 'opensheaf_too_large' );
 		}
@@ -481,7 +495,7 @@ class Opensheaf_Store {
 		$dir  = dirname( $full );
 		if ( ! is_dir( $dir ) ) {
 			for ( $p = Opensheaf_Paths::parent( $path ); '' !== $p; $p = Opensheaf_Paths::parent( $p ) ) {
-				if ( is_file( $base . '/' . $p ) ) {
+				if ( is_file( $base . '/' . Opensheaf_Paths::disk( $p ) ) ) {
 					throw new Opensheaf_Error( 'cannot stage ' . Opensheaf_Paths::shown( $path ) . ': a file is in the way', 409, 'opensheaf_bad_upload' );
 				}
 			}
@@ -901,6 +915,7 @@ class Opensheaf_Store {
 	private function check_name( $path ) {
 		$dir = $this->archive_dir();
 		foreach ( explode( '/', $path ) as $segment ) {
+			$segment = Opensheaf_Paths::encode( $segment );
 			if ( in_array( $segment, $this->names( $dir ), true ) ) {
 				$dir .= '/' . $segment;
 				continue;
@@ -1007,8 +1022,8 @@ class Opensheaf_Store {
 		$op    = $plan['id'];
 		$aside = $this->applying_dir( $op );
 		foreach ( $plan['moves'] as $rel ) {
-			$from = $aside . '/' . $rel;
-			$to   = $this->archive_dir() . '/' . $rel;
+			$from = $aside . '/' . Opensheaf_Paths::disk( $rel );
+			$to   = $this->archive_dir() . '/' . Opensheaf_Paths::disk( $rel );
 			clearstatcache();
 			if ( ! file_exists( $from ) && ! is_link( $from ) ) {
 				$this->check_moved( $plan, $rel );
@@ -1026,12 +1041,12 @@ class Opensheaf_Store {
 			}
 		}
 		foreach ( $plan['remove'] as $path ) {
-			$full = $this->archive_dir() . '/' . $path;
+			$full = $this->archive_dir() . '/' . Opensheaf_Paths::disk( $path );
 			if ( is_link( $full ) || is_file( $full ) ) {
 				@unlink( $full );
 			}
 			for ( $p = Opensheaf_Paths::parent( $path ); '' !== $p; $p = Opensheaf_Paths::parent( $p ) ) {
-				if ( ! @rmdir( $this->archive_dir() . '/' . $p ) ) {
+				if ( ! @rmdir( $this->archive_dir() . '/' . Opensheaf_Paths::disk( $p ) ) ) {
 					break;
 				}
 			}
@@ -1044,7 +1059,7 @@ class Opensheaf_Store {
 		}
 		$given = (array) $plan['headers'];
 		foreach ( $plan['write'] as $w ) {
-			$full = $this->archive_dir() . '/' . $w['path'];
+			$full = $this->archive_dir() . '/' . Opensheaf_Paths::disk( $w['path'] );
 			clearstatcache( true, $full );
 			$st = @stat( $full );
 			if ( false === $st ) {
@@ -1080,7 +1095,7 @@ class Opensheaf_Store {
 			if ( ! Opensheaf_Paths::below( $w['path'], $rel ) ) {
 				continue;
 			}
-			$full = $this->archive_dir() . '/' . $w['path'];
+			$full = $this->archive_dir() . '/' . Opensheaf_Paths::disk( $w['path'] );
 			clearstatcache( true, $full );
 			$sha = is_file( $full ) && filesize( $full ) === $w['size'] ? @hash_file( 'sha256', $full ) : false;
 			if ( false === $sha || ! hash_equals( $w['sha256'], $sha ) ) {

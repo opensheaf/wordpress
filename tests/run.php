@@ -107,7 +107,7 @@ function plan_of( $s, $op ) {
 function contents( $s ) {
 	$out = array();
 	foreach ( $s->listing() as $f ) {
-		$out[ $f['path'] ] = file_get_contents( $s->archive_dir() . '/' . $f['path'] );
+		$out[ $f['path'] ] = file_get_contents( $s->archive_dir() . '/' . Opensheaf_Paths::disk( $f['path'] ) );
 	}
 	return $out;
 }
@@ -246,7 +246,7 @@ test(
 		$sizes = $s->upload( 'oppieces01', array( array( 'path' => 'big.pdf', 'offset' => 400, 'data' => base64_encode( substr( $bytes, 400 ) ) ) ) );
 		same( 1000, $sizes['big.pdf'] );
 		$s->apply( array( 'id' => 'oppieces01', 'base' => 0, 'write' => array( array( 'path' => 'big.pdf', 'size' => 1000, 'sha256' => hash( 'sha256', $bytes ) ) ), 'order' => array( 'big.pdf' ) ) );
-		same( $bytes, file_get_contents( $s->archive_dir() . '/big.pdf' ) );
+		same( $bytes, file_get_contents( $s->archive_dir() . '/big~2epdf' ) );
 		fails( function () use ( $s ) { $s->upload( 'oppieces01', array( array( 'path' => 'x', 'offset' => 0, 'data' => '' ) ) ); }, 409, 'opensheaf_applied' );
 	}
 );
@@ -335,7 +335,7 @@ test(
 		file_put_contents( $s->root . '/journal.json', json_encode( $p ) );
 		// The first move made, then PHP stopped.
 		rename( $s->root . '/applying/' . $op . '/ocfl/o/v2', $s->archive_dir() . '/ocfl/o/v2' );
-		same( 'd1', file_get_contents( $s->archive_dir() . '/opensheaf.json' ) );
+		same( 'd1', file_get_contents( $s->archive_dir() . '/opensheaf~2ejson' ) );
 		same( true, $s->recover() );
 		same( array( 'ocfl/o/inventory.json' => 'i2', 'ocfl/o/v2/content/b' => 'b', 'opensheaf.json' => 'd2' ), contents( $s ) );
 		same( 2, $s->revision() );
@@ -777,6 +777,40 @@ test(
 		flock( $h, LOCK_UN );
 		unlink( $s->root . '/journal.json' );
 		same( false, $s->recover() );
+	}
+);
+
+// ----------------------------------------------------------------------
+// Decided in opensheaf.github.io#83: names on the disk that never run.
+
+test(
+	'names on the disk have no dot, so that no server runs them',
+	function () {
+		$s = store();
+		put( $s, array( 'x/run.php' => '<?php echo 1;', 'x/.htaccess' => 'SetHandler php', 'a~b.c/d..e' => '1', 'ocfl/0=ocfl_1.1' => 'ocfl' ) );
+		$disk = array();
+		$it   = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $s->archive_dir(), FilesystemIterator::SKIP_DOTS ), RecursiveIteratorIterator::SELF_FIRST );
+		foreach ( $it as $f ) {
+			$disk[] = substr( $f->getPathname(), strlen( $s->archive_dir() ) + 1 );
+			same( false, strpos( $f->getFilename(), '.' ), 'no dot in ' . $f->getFilename() );
+		}
+		sort( $disk );
+		same( array( 'a~7eb~2ec', 'a~7eb~2ec/d~2e~2ee', 'ocfl', 'ocfl/0=ocfl_1~2e1', 'x', 'x/run~2ephp', 'x/~2ehtaccess' ), $disk );
+		same( array( 'a~b.c/d..e', 'ocfl/0=ocfl_1.1', 'x/.htaccess', 'x/run.php' ), array_map( function ( $f ) { return $f['path']; }, $s->listing() ) );
+		// A file the plugin did not write, with a dot in its name, is not
+		// part of the archive, and is not served.
+		file_put_contents( $s->archive_dir() . '/x/evil.php', 'x' );
+		file_put_contents( $s->archive_dir() . '/x/run~2ephp~zz', 'x' );
+		same( 4, count( $s->listing() ) );
+		$h = new Opensheaf_Handler( $s, '/' );
+		same( 404, $h->respond( 'GET', '/x/evil.php' )['status'] );
+		same( 404, $h->respond( 'GET', '/x/run~2ephp' )['status'] );
+		same( 200, $h->respond( 'GET', '/x/run.php' )['status'] );
+		foreach ( array( 'a', '.', '~', '~2e', 'a.b~c', '...' ) as $n ) {
+			same( $n, Opensheaf_Paths::decode( Opensheaf_Paths::encode( $n ) ) );
+		}
+		// A segment too long once encoded is refused before it is staged.
+		fails( function () use ( $s ) { $s->upload( 'oplong0001', array( array( 'path' => str_repeat( '.a', 100 ), 'offset' => 0, 'data' => '' ) ) ); }, 400, 'opensheaf_bad_path' );
 	}
 );
 

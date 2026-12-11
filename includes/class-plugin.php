@@ -6,8 +6,8 @@
  * Settings, each overridden by a constant in wp-config.php:
  *
  *   OPENSHEAF_DATA_DIR     the data folder (holding archive/), outside the
- *                          web root; by default opensheaf-data next to the
- *                          WordPress folder
+ *                          web root; no default: nothing is served until
+ *                          the administrator chooses one
  *   OPENSHEAF_PATH         the path of the archive's URL below the site's
  *                          address (default: archive)
  *   OPENSHEAF_MANAGER      the Manager's origins, separated by spaces
@@ -37,6 +37,12 @@ class Opensheaf_Plugin {
 		self::$basename = plugin_basename( $file );
 		register_activation_hook( $file, array( __CLASS__, 'activate' ) );
 		register_deactivation_hook( $file, array( __CLASS__, 'deactivate' ) );
+		if ( is_multisite() ) {
+			// Not on a network until groups and institutions come
+			// (opensheaf.github.io#83): users, and so their passwords, are
+			// shared by its sites, where the plugin cannot confine them.
+			return self::$instance;
+		}
 		add_filter( 'do_parse_request', array( self::$instance, 'serve' ), 0, 3 );
 		new Opensheaf_Rest( self::$instance );
 		new Opensheaf_Auth( self::$instance );
@@ -46,10 +52,17 @@ class Opensheaf_Plugin {
 		return self::$instance;
 	}
 
-	public static function activate() {
+	public static function activate( $network_wide = false ) {
+		if ( is_multisite() ) {
+			wp_die(
+				'OpenSheaf does not run on a multisite network yet: the network\'s users, and their application passwords, are shared by all its sites, where the plugin could not keep the Manager\'s passwords to its routes.',
+				'OpenSheaf',
+				array( 'back_link' => true )
+			);
+		}
 		Opensheaf_Auth::add_roles();
 		$self = self::$instance ? self::$instance : new self();
-		if ( ! $self->inside_web_root() ) {
+		if ( null === $self->dir_problem() ) {
 			$self->store()->ensure();
 		}
 	}
@@ -70,7 +83,80 @@ class Opensheaf_Plugin {
 			return rtrim( OPENSHEAF_DATA_DIR, '/' );
 		}
 		$dir = (string) get_option( 'opensheaf_data_dir', '' );
-		return '' !== $dir ? self::normal( $dir ) : dirname( rtrim( ABSPATH, '/' ) ) . '/opensheaf-data';
+		// No default: a folder next to WordPress's is, on many shared hosts,
+		// inside another site's web root (opensheaf.github.io#83).
+		return '' !== $dir ? self::normal( $dir ) : '';
+	}
+
+	/**
+	 * What keeps the data folder from being used, or null: none chosen,
+	 * one inside the web root, or one found served over HTTP.
+	 */
+	public function dir_problem() {
+		if ( '' === $this->data_dir() ) {
+			return 'No data folder is chosen. Choose one outside the web root, in Settings, OpenSheaf; nothing is served meanwhile.';
+		}
+		if ( $this->inside_web_root() ) {
+			return 'The data folder is inside the web root, where the web server could serve its files. Choose a folder outside it; the archive is not served meanwhile.';
+		}
+		$check = get_option( 'opensheaf_dir_check' );
+		if ( is_array( $check ) && isset( $check['dir'] ) && $check['dir'] === $this->data_dir() && ! empty( $check['served'] ) ) {
+			return 'A file of the data folder was served at ' . $check['served'] . ': the folder is in a web root. Choose a folder outside it; the archive is not served meanwhile.';
+		}
+		return null;
+	}
+
+	/**
+	 * Look for the data folder over HTTP: a file written there is asked
+	 * for at the addresses where this site would serve it, were the folder
+	 * below a folder it serves (the document root, or one above it that
+	 * the server shows). Another site's web root holding the folder is
+	 * beyond what can be tried from here; the names on the disk never run
+	 * there (Opensheaf_Paths::encode). Returns the result, also kept in
+	 * the option opensheaf_dir_check.
+	 */
+	public function check_dir_over_http() {
+		$data   = $this->data_dir();
+		$result = array( 'dir' => $data, 'served' => null, 'tried' => 0, 'at' => time() );
+		if ( '' === $data || ! is_dir( $data ) || ! function_exists( 'wp_remote_get' ) ) {
+			return $result;
+		}
+		$name  = 'probe-' . wp_generate_password( 16, false );
+		$token = wp_generate_password( 32, false );
+		if ( false === @file_put_contents( "$data/$name", $token ) ) {
+			return $result;
+		}
+		$origin = preg_replace( '#^(https?://[^/]+).*$#', '$1', home_url( '/' ) );
+		$real   = realpath( $data );
+		$real   = false !== $real ? $real : $data;
+		$urls   = array();
+		$roots  = array( dirname( rtrim( ABSPATH, '/' ) ) );
+		if ( ! empty( $_SERVER['DOCUMENT_ROOT'] ) ) {
+			$roots[] = (string) $_SERVER['DOCUMENT_ROOT']; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
+		}
+		foreach ( $roots as $root ) {
+			$r = realpath( $root );
+			for ( $k = 0; false !== $r && $k < 3; $k++, $r = dirname( $r ) ) {
+				if ( Opensheaf_Paths::below( $real, $r ) ) {
+					$rel                                     = ltrim( substr( $real, strlen( rtrim( $r, '/' ) ) ), '/' );
+					$urls[ $origin . '/' . $rel . '/' . $name ] = true;
+				}
+				if ( '/' === $r ) {
+					break;
+				}
+			}
+		}
+		foreach ( array_keys( $urls ) as $url ) {
+			$result['tried']++;
+			$r = wp_remote_get( $url, array( 'timeout' => 5, 'redirection' => 0, 'sslverify' => false ) );
+			if ( ! is_wp_error( $r ) && 200 === wp_remote_retrieve_response_code( $r ) && false !== strpos( wp_remote_retrieve_body( $r ), $token ) ) {
+				$result['served'] = $url;
+				break;
+			}
+		}
+		@unlink( "$data/$name" );
+		update_option( 'opensheaf_dir_check', $result, false );
+		return $result;
 	}
 
 	/**
@@ -194,7 +280,7 @@ class Opensheaf_Plugin {
 	 * (template_redirect) and anything a theme sends.
 	 */
 	public function serve( $do, $wp = null, $extra = null ) {
-		if ( ! isset( $_SERVER['REQUEST_URI'] ) || $this->inside_web_root() || null !== $this->path_problem() ) {
+		if ( ! isset( $_SERVER['REQUEST_URI'] ) || null !== $this->dir_problem() || null !== $this->path_problem() ) {
 			return $do;
 		}
 		$store = $this->store();

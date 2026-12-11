@@ -69,6 +69,33 @@ class Opensheaf_Paths {
 	}
 
 	/**
+	 * The name on the disk of a segment of a path: its dots written `~2e`
+	 * and its tildes `~7e`. A name with no dot has no extension, so no web
+	 * server runs it (`run.php` is `run~2ephp`), nor reads it as its own
+	 * (`.htaccess` is `~2ehtaccess`), even in a folder it serves.
+	 */
+	public static function encode( $segment ) {
+		return strtr( (string) $segment, array( '~' => '~7e', '.' => '~2e' ) );
+	}
+
+	/**
+	 * The segment a name on the disk stands for, or null for a name the
+	 * plugin never writes (one with a dot, or another escape).
+	 */
+	public static function decode( $name ) {
+		$name = (string) $name;
+		if ( false !== strpos( $name, '.' ) || preg_match( '/~(?!7e|2e)/', $name ) ) {
+			return null;
+		}
+		return strtr( $name, array( '~7e' => '~', '~2e' => '.' ) );
+	}
+
+	/** The relative name on the disk of a path: each segment encoded. */
+	public static function disk( $path ) {
+		return implode( '/', array_map( array( __CLASS__, 'encode' ), explode( '/', (string) $path ) ) );
+	}
+
+	/**
 	 * A path to be written: checked, and in NFC even where PHP lacks the
 	 * intl extension, which check() needs to see it. Without it only ASCII
 	 * names, NFC by construction, are written; the settings say why.

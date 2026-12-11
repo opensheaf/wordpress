@@ -5,10 +5,16 @@
  * - The capability `opensheaf_manage`, held by administrators and by the
  *   role `opensheaf_manager`, made for the user the Manager writes as.
  * - An application password carries every capability of its user, on
- *   every REST route and over XML-RPC. One made for the Manager (its
- *   app_id is MANAGER_APP_ID), and any held by a user whose only role is
- *   `opensheaf_manager`, is accepted on the plugin's routes only, and on
- *   the routes the Manager needs to find and revoke its own password.
+ *   every REST route and over XML-RPC. The Manager writes as a user of
+ *   its own, whose only role is `opensheaf_manager`; its passwords are
+ *   accepted on the plugin's routes only, and on the routes the Manager
+ *   needs to find and revoke its own password.
+ * - Never as anyone else (opensheaf.github.io#83): a password made for
+ *   the Manager (its app_id is MANAGER_APP_ID) by any other user is
+ *   refused everywhere, and WordPress's approval page refuses to make
+ *   one, as it refuses a request that comes back to the Manager without
+ *   the Manager's app_id (a Manager taken over asking an administrator
+ *   for a password that works everywhere).
  * - The plugin's routes answer cross-origin requests from the Manager's
  *   origin only. WordPress answers every other route for any origin; the
  *   password, not CORS, is what protects them.
@@ -27,6 +33,8 @@ class Opensheaf_Auth {
 	public function __construct( Opensheaf_Plugin $plugin ) {
 		$this->plugin = $plugin;
 		add_action( 'wp_authenticate_application_password_errors', array( $this, 'password_errors' ), 10, 3 );
+		add_action( 'wp_authorize_application_password_request_errors', array( $this, 'approval_errors' ), 10, 3 );
+		add_action( 'wp_create_application_password', array( $this, 'created' ), 10, 4 );
 		add_filter( 'rest_authentication_errors', array( $this, 'rest_errors' ), 99 );
 		add_filter( 'rest_pre_dispatch', array( $this, 'dispatch_errors' ), 1, 3 );
 		add_filter( 'rest_pre_serve_request', array( $this, 'cors' ), 11, 4 );
@@ -79,6 +87,65 @@ class Opensheaf_Auth {
 		}
 	}
 
+	/** Whether a user is the one made for the Manager: OpenSheaf Manager its only role. */
+	public static function managers_user( $user ) {
+		return $user instanceof WP_User && array( Opensheaf_Plugin::ROLE ) === array_values( (array) $user->roles );
+	}
+
+	/** Whether a password item was made for the Manager. */
+	private static function for_manager( $item ) {
+		return is_array( $item ) && isset( $item['app_id'] ) && self::MANAGER_APP_ID === $item['app_id'];
+	}
+
+	/**
+	 * What forbids approving a request on WordPress's page: one from the
+	 * Manager, or whose answer goes back to the Manager's origin, is
+	 * approved only by the user made for the Manager, and only with the
+	 * Manager's app_id. Returns code => message.
+	 */
+	private function approval_problems( $request, $user ) {
+		$app_id  = isset( $request['app_id'] ) ? (string) $request['app_id'] : '';
+		$to      = isset( $request['success_url'] ) ? (string) $request['success_url'] : '';
+		$origin  = strtolower( (string) preg_replace( '#^(https?://[^/]+).*$#i', '$1', $to ) );
+		$manager = '' !== $to && in_array( $origin, array_map( 'strtolower', $this->plugin->manager_origins() ), true );
+		$out     = array();
+		if ( $manager && self::MANAGER_APP_ID !== $app_id ) {
+			$out['opensheaf_app_id'] = 'A request answered to the OpenSheaf Manager must come from the Manager itself (its app_id is missing): it is not approved.';
+		}
+		if ( ( $manager || self::MANAGER_APP_ID === $app_id ) && ! self::managers_user( $user ) ) {
+			$out['opensheaf_not_managers_user'] = 'The OpenSheaf Manager is approved only by the user made for it, whose only role is OpenSheaf Manager: log out, and log in as that user. A password of yours would open the whole site.';
+		}
+		return $out;
+	}
+
+	public function approval_errors( $error, $request, $user = null ) {
+		foreach ( $this->approval_problems( $request, $user instanceof WP_User ? $user : wp_get_current_user() ) as $code => $message ) {
+			$error->add( $code, $message );
+		}
+	}
+
+	/**
+	 * A password made against these rules is revoked at once: one made for
+	 * the Manager by another user through the REST API, and one made on
+	 * the approval page's form, which WordPress makes before it checks the
+	 * request.
+	 */
+	public function created( $user_id, $item, $password = null, $args = array() ) {
+		if ( ! isset( $item['uuid'] ) ) {
+			return;
+		}
+		$user = get_userdata( $user_id );
+		$bad  = self::for_manager( $item ) && ! self::managers_user( $user );
+		// phpcs:disable WordPress.Security.NonceVerification, WordPress.Security.ValidatedSanitizedInput -- WordPress has checked its nonce.
+		if ( isset( $_POST['action'] ) && 'authorize_application_password' === $_POST['action'] ) {
+			$bad = $bad || array() !== $this->approval_problems( wp_unslash( $_POST ), $user );
+		}
+		// phpcs:enable
+		if ( $bad ) {
+			WP_Application_Passwords::delete_application_password( $user_id, $item['uuid'] );
+		}
+	}
+
 	/**
 	 * Whether a user, with the application password it used (if any), is
 	 * kept to the plugin's routes.
@@ -101,10 +168,7 @@ class Opensheaf_Auth {
 		if ( ! ( $user instanceof WP_User ) ) {
 			return false;
 		}
-		if ( array( Opensheaf_Plugin::ROLE ) === array_values( (array) $user->roles ) ) {
-			return true;
-		}
-		return is_array( $item ) && isset( $item['app_id'] ) && self::MANAGER_APP_ID === $item['app_id'];
+		return self::managers_user( $user ) || self::for_manager( $item );
 	}
 
 	private static function route() {
@@ -194,6 +258,10 @@ class Opensheaf_Auth {
 	 * plugin's. rest_errors() checks again once the route is known.
 	 */
 	public function password_errors( $error, $user, $item ) {
+		if ( self::for_manager( $item ) && ! self::managers_user( $user ) ) {
+			$error->add( 'opensheaf_not_managers_user', 'A password made for the OpenSheaf Manager by a user other than the one made for it is accepted nowhere.' );
+			return;
+		}
 		if ( ! $this->confined_item( $user, $item ) ) {
 			return;
 		}

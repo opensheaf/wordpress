@@ -112,8 +112,9 @@ class Opensheaf_Settings {
 	}
 
 	private function problem() {
-		if ( $this->plugin->inside_web_root() ) {
-			return 'The data folder is inside the web root, where the web server could run the files of a deposit. Choose a folder outside it; the archive is not served meanwhile.';
+		$dir = $this->plugin->dir_problem();
+		if ( null !== $dir ) {
+			return $dir;
 		}
 		if ( ! $this->plugin->store()->ready() ) {
 			return 'The data folder ' . $this->plugin->data_dir() . ' does not exist and could not be made.';
@@ -145,10 +146,16 @@ class Opensheaf_Settings {
 		}
 		$plugin = $this->plugin;
 		$store  = $plugin->store();
-		if ( ! $plugin->inside_web_root() && ! $store->ready() ) {
+		if ( '' !== $plugin->data_dir() && ! $plugin->inside_web_root() && ! $store->ready() ) {
 			$error = $store->ensure();
 		}
-		$ready  = ! $plugin->inside_web_root() && $store->ready();
+		// The folder looked for over HTTP once, when chosen or changed.
+		$check = get_option( 'opensheaf_dir_check' );
+		if ( '' !== $plugin->data_dir() && ! $plugin->inside_web_root() && is_dir( $plugin->data_dir() )
+			&& ! ( is_array( $check ) && isset( $check['dir'] ) && $check['dir'] === $plugin->data_dir() ) ) {
+			$check = $plugin->check_dir_over_http();
+		}
+		$ready  = null === $plugin->dir_problem() && $store->ready();
 		$fixed  = array(
 			'opensheaf_data_dir' => defined( 'OPENSHEAF_DATA_DIR' ),
 			'opensheaf_path'     => defined( 'OPENSHEAF_PATH' ),
@@ -164,8 +171,11 @@ class Opensheaf_Settings {
 			<h2>State</h2>
 			<table class="widefat striped" style="max-width:60em">
 				<tr><th>Archive address</th><td><code><?php echo esc_html( $plugin->public_url() ); ?></code></td></tr>
-				<tr><th>Data folder</th><td><code><?php echo esc_html( $plugin->data_dir() ); ?></code>
-					<?php echo $ready ? '' : '<br><strong>' . esc_html( isset( $error ) && $error ? $error : 'not ready' ) . '</strong>'; ?></td></tr>
+				<tr><th>Data folder</th><td><?php echo '' === $plugin->data_dir() ? 'none chosen' : '<code>' . esc_html( $plugin->data_dir() ) . '</code>'; ?>
+					<?php echo $ready ? '' : '<br><strong>' . esc_html( isset( $error ) && $error ? $error : (string) $plugin->dir_problem() ) . '</strong>'; ?>
+					<?php if ( is_array( $check ) && isset( $check['dir'] ) && $check['dir'] === $plugin->data_dir() && empty( $check['served'] ) ) : ?>
+					<br>Not served at the <?php echo (int) $check['tried']; ?> addresses of this site where it could be. A folder inside another site's web root cannot be seen from here: there its files could be read, though never run.
+					<?php endif; ?></td></tr>
 				<?php if ( $ready ) : ?>
 				<tr><th>Revision</th><td><?php echo (int) $store->revision(); ?></td></tr>
 				<tr><th>Storage root</th><td><?php $root = $store->storage_root(); echo null === $root ? 'none: <code>opensheaf.json</code> is missing or names no valid <code>storageRoot</code>, so no file runs scripts' : '<code>' . esc_html( $root . '/' ) . '</code>'; ?></td></tr>
@@ -187,8 +197,8 @@ class Opensheaf_Settings {
 						<td><input class="regular-text" name="opensheaf_manager" id="opensheaf_manager" value="<?php echo esc_attr( implode( ' ', $plugin->manager_origins() ) ); ?>" <?php disabled( $fixed['opensheaf_manager'] ); ?>>
 						<p class="description">The origins that may write the archive from a browser, separated by spaces.</p></td></tr>
 					<tr><th><label for="opensheaf_data_dir">Data folder</label></th>
-						<td><input class="regular-text" name="opensheaf_data_dir" id="opensheaf_data_dir" value="<?php echo esc_attr( (string) get_option( 'opensheaf_data_dir', '' ) ); ?>" placeholder="<?php echo esc_attr( $plugin->data_dir() ); ?>" <?php disabled( $fixed['opensheaf_data_dir'] ); ?>>
-						<p class="description">An absolute path outside the web root, on a file system that keeps names differing only in case apart.</p></td></tr>
+						<td><input class="regular-text" name="opensheaf_data_dir" id="opensheaf_data_dir" value="<?php echo esc_attr( (string) get_option( 'opensheaf_data_dir', '' ) ); ?>" placeholder="/home/you/opensheaf-data" <?php disabled( $fixed['opensheaf_data_dir'] ); ?>>
+						<p class="description">An absolute path outside every web root: not inside this site's folder, nor inside another site's (on shared hosting, a second domain's folder often sits inside the main one's). It is looked for over HTTP once saved.</p></td></tr>
 				</table>
 				<?php submit_button(); ?>
 			</form>

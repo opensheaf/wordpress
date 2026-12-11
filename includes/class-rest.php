@@ -95,8 +95,9 @@ class Opensheaf_Rest {
 	}
 
 	private function store() {
-		if ( $this->plugin->inside_web_root() ) {
-			throw new Opensheaf_Error( 'the data folder is inside the web root, where its files could be run; see Settings, OpenSheaf', 503, 'opensheaf_not_ready' );
+		$problem = $this->plugin->dir_problem();
+		if ( null !== $problem ) {
+			throw new Opensheaf_Error( $problem, 503, 'opensheaf_not_ready' );
 		}
 		$store = $this->plugin->store();
 		if ( ! $store->ready() ) {

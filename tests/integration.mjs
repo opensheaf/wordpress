@@ -3,10 +3,12 @@
 //
 //   node tests/integration.mjs http://127.0.0.1:9481 creds.json
 //
-// creds.json: { manager, admin, adminManager }, each "login:password",
-// application passwords of: the user with the role opensheaf_manager (made
-// for the Manager), an administrator's for another application, and an
-// administrator's made for the Manager.
+// creds.json: { manager, manager2, admin, adminManager, managerLogin,
+// adminLogin }, each "login:password": application passwords of the user
+// with the role opensheaf_manager (two, made for the Manager), an
+// administrator's for another application, and an administrator's made for
+// the Manager (made as before the plugin refused it); and the login
+// passwords of the Manager's user and of the administrator.
 
 import { readFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -71,7 +73,9 @@ test('the routes need the capability', async () => {
   assert.equal(j.status, 400);
 });
 
-test('the Manager\'s passwords are kept to the plugin\'s routes', async () => {
+test('the Manager\'s passwords are kept to the plugin\'s routes; an administrator\'s are refused everywhere', async () => {
+  const a = await fetch(api('archive'), { headers: auth('adminManager') });
+  assert.equal(a.status, 401, 'an administrator\'s password for the Manager, even on the plugin\'s routes');
   for (const who of ['manager', 'adminManager']) {
     const r = await fetch(`${site}/wp-json/wp/v2/users/me?context=edit`, { headers: auth(who) });
     assert.ok([401, 403].includes(r.status), `${who}: ${r.status}`);
@@ -94,17 +98,69 @@ test('the Manager\'s passwords are kept to the plugin\'s routes', async () => {
 test('a confined password revokes itself alone, by the method WordPress dispatches', async () => {
   const pw = `${site}/wp-json/wp/v2/users/me/application-passwords`;
   const uuid = async (who) => (await json(await fetch(`${pw}/introspect`, { headers: auth(who) }))).uuid;
-  const other = await uuid('admin'), own = await uuid('adminManager');
+  const other = await uuid('manager'), own = await uuid('manager2');
   // Another password of its user: not deleted.
-  const d = await fetch(`${pw}/${other}`, { method: 'DELETE', headers: auth('adminManager') });
+  const d = await fetch(`${pw}/${other}`, { method: 'DELETE', headers: auth('manager2') });
   assert.ok([401, 403].includes(d.status), `delete another: ${d.status}`);
-  assert.equal((await fetch(`${site}/wp-json/wp/v2/users/me`, { headers: auth('admin') })).status, 200);
+  assert.equal(await uuid('manager'), other);
   // Its own, updated through a method override: refused.
   for (const [url, headers] of [[`${pw}/${own}?_method=POST`, {}], [`${pw}/${own}`, { 'x-http-method-override': 'POST' }]]) {
-    const r = await fetch(url, { method: 'DELETE', headers: { ...auth('adminManager'), ...headers, 'content-type': 'application/json' }, body: '{"name":"renamed"}' });
+    const r = await fetch(url, { method: 'DELETE', headers: { ...auth('manager2'), ...headers, 'content-type': 'application/json' }, body: '{"name":"renamed"}' });
     assert.ok([401, 403].includes(r.status), `override: ${r.status}`);
   }
-  assert.equal(await uuid('adminManager'), own);
+  assert.equal(await uuid('manager2'), own);
+});
+
+// A browser's session on the site: logged in with a login password.
+async function login(who) {
+  const [log, pwd] = creds[who].split(':');
+  const r = await fetch(`${site}/wp-login.php`, {
+    method: 'POST', redirect: 'manual',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: 'wordpress_test_cookie=WP%20Cookie%20check' },
+    body: new URLSearchParams({ log, pwd, testcookie: '1', 'wp-submit': 'Log In' }),
+  });
+  assert.equal(r.status, 302, `${who} logged in`);
+  return r.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+}
+
+test('the approval page: the Manager approved only by its own user, and only with its app_id', async () => {
+  const page = async (who, params) => {
+    const r = await fetch(`${site}/wp-admin/authorize-application.php?${new URLSearchParams(params)}`, { headers: { cookie: await login(who) } });
+    return r.text();
+  };
+  const manager = { app_name: 'OpenSheaf Manager', app_id: '5d1c3f8a-0b7e-4c52-9a61-0f3e2b8d4c17', success_url: `${MANAGER}/` };
+  assert.match(await page('managerLogin', manager), /name="approve"/, 'the Manager\'s user may approve');
+  const admin = await page('adminLogin', manager);
+  assert.doesNotMatch(admin, /name="approve"/);
+  assert.match(admin, /only by the user made for it/);
+  const noId = await page('managerLogin', { app_name: 'Something', success_url: `${MANAGER}/back` });
+  assert.doesNotMatch(noId, /name="approve"/);
+  assert.match(noId, /app_id is missing/);
+  // Another application, elsewhere: WordPress's to decide, as before.
+  assert.match(await page('adminLogin', { app_name: 'Other', success_url: 'https://other.example/' }), /name="approve"/);
+});
+
+test('the settings page: the data folder, looked for over HTTP', async () => {
+  const r = await fetch(`${site}/wp-admin/options-general.php?page=opensheaf`, { headers: { cookie: await login('adminLogin') } });
+  const html = await r.text();
+  assert.equal(r.status, 200);
+  assert.match(html, /<code>\/opensheaf-data<\/code>/);
+  assert.match(html, /Not served at the \d+ addresses of this site/);
+});
+
+test('a password for the Manager made by an administrator through the API is revoked at once', async () => {
+  const r = await fetch(`${site}/wp-json/wp/v2/users/me/application-passwords`, {
+    method: 'POST', headers: { ...auth('admin'), 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'sneaky', app_id: '5d1c3f8a-0b7e-4c52-9a61-0f3e2b8d4c17' }),
+  });
+  const made = await json(r);
+  const login = `admin:${made.password}`;
+  if (made.password) {
+    const t = await fetch(`${site}/wp-json/wp/v2/users/me`, { headers: { authorization: 'Basic ' + Buffer.from(login).toString('base64') } });
+    assert.equal(t.status, 401);
+  }
+  const list = await json(await fetch(`${site}/wp-json/wp/v2/users/me/application-passwords`, { headers: auth('admin') }));
+  assert.ok(!list.some((p) => p.name === 'sneaky'), 'not kept');
 });
 
 test('CORS: the plugin\'s routes answer the Manager\'s origin only', async () => {

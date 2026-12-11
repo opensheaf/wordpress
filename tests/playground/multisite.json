@@ -1,0 +1,4 @@
+{ "steps": [
+  { "step": "enableMultisite" },
+  { "step": "runPHP", "code": "<?php require '/wordpress/wp-load.php'; require_once ABSPATH . 'wp-admin/includes/plugin.php'; add_filter('wp_die_handler', function () { return function ($m) { file_put_contents('/out/died.txt', is_string($m) ? $m : 'died'); throw new Exception('died'); }; }); try { $r = activate_plugin('opensheaf/opensheaf.php', '', true); } catch (Exception $e) { $r = 'exception'; } file_put_contents('/out/result.txt', json_encode(array('multisite' => is_multisite(), 'result' => is_wp_error($r) ? $r->get_error_message() : $r, 'active' => is_plugin_active_for_network('opensheaf/opensheaf.php') || is_plugin_active('opensheaf/opensheaf.php'))));" }
+] }

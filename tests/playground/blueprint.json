@@ -1,7 +1,18 @@
 {
   "steps": [
-    { "step": "activatePlugin", "pluginPath": "opensheaf/opensheaf.php" },
-    { "step": "setSiteOptions", "options": { "permalink_structure": "/%postname%/" } },
-    { "step": "runPHP", "code": "<?php require '/wordpress/wp-load.php'; $id = wp_create_user('manager', wp_generate_password(24), 'manager@example.invalid'); $u = new WP_User($id); $u->set_role('opensheaf_manager'); list($pw) = WP_Application_Passwords::create_new_application_password($id, array('name' => 'OpenSheaf Manager', 'app_id' => '5d1c3f8a-0b7e-4c52-9a61-0f3e2b8d4c17')); $a = get_user_by('login', 'admin'); list($apw) = WP_Application_Passwords::create_new_application_password($a->ID, array('name' => 'Other')); list($mpw) = WP_Application_Passwords::create_new_application_password($a->ID, array('name' => 'Manager as admin', 'app_id' => '5d1c3f8a-0b7e-4c52-9a61-0f3e2b8d4c17')); file_put_contents('/out/creds.json', json_encode(array('manager' => 'manager:' . $pw, 'admin' => 'admin:' . $apw, 'adminManager' => 'admin:' . $mpw)));" }
+    {
+      "step": "activatePlugin",
+      "pluginPath": "opensheaf/opensheaf.php"
+    },
+    {
+      "step": "setSiteOptions",
+      "options": {
+        "permalink_structure": "/%postname%/"
+      }
+    },
+    {
+      "step": "runPHP",
+      "code": "<?php require '/wordpress/wp-load.php';\n$mid = '5d1c3f8a-0b7e-4c52-9a61-0f3e2b8d4c17';\n$mlogin = wp_generate_password(24, false); $alogin = wp_generate_password(24, false);\n$id = wp_create_user('manager', $mlogin, 'manager@example.invalid'); $u = new WP_User($id); $u->set_role('opensheaf_manager');\nlist($pw) = WP_Application_Passwords::create_new_application_password($id, array('name' => 'OpenSheaf Manager', 'app_id' => $mid));\nlist($pw2) = WP_Application_Passwords::create_new_application_password($id, array('name' => 'OpenSheaf Manager, another tab', 'app_id' => $mid));\n$a = get_user_by('login', 'admin'); wp_set_password($alogin, $a->ID);\nlist($apw) = WP_Application_Passwords::create_new_application_password($a->ID, array('name' => 'Other'));\n// Made as before the plugin refused it (the plugin revokes it when made now).\nremove_all_actions('wp_create_application_password');\nlist($mpw) = WP_Application_Passwords::create_new_application_password($a->ID, array('name' => 'Manager as admin', 'app_id' => $mid));\nfile_put_contents('/out/creds.json', json_encode(array('manager' => 'manager:' . $pw, 'manager2' => 'manager:' . $pw2, 'admin' => 'admin:' . $apw, 'adminManager' => 'admin:' . $mpw, 'managerLogin' => 'manager:' . $mlogin, 'adminLogin' => 'admin:' . $alogin)));"
+    }
   ]
 }

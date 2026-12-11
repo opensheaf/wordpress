@@ -13,7 +13,7 @@ const plugin = `${site}/wp-json/wp/v2/plugins/opensheaf/opensheaf`;
 const status = (who, url, init = {}) => fetch(url, { ...init, headers: { ...auth(who), ...(init.headers || {}) } }).then((r) => r.status);
 const me = `${site}/wp-json/wp/v2/users/me?context=edit`;
 
-for (const who of ['manager', 'adminManager']) assert.equal(await status(who, `${site}/wp-json/opensheaf/v1/archive`), 200, who);
+assert.equal(await status('manager', `${site}/wp-json/opensheaf/v1/archive`), 200);
 const off = await status('admin', plugin, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"status":"inactive"}' });
 assert.equal(off, 200, 'deactivated');
 try {

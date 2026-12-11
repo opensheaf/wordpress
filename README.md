@@ -15,21 +15,27 @@ of the specification's repository; the work is tracked in
 **State:** first phase, not released. The plugin serves an archive and
 takes operations through its routes; opensheaf-js writes through them
 (`WordPressStorage`, chapter 51 of opensheaf-js), and the Manager connects
-a site and writes to it (on its branch `wordpress-sites`, not yet
-published). The self-check is not written yet.
+a site and writes to it (published at manager.opensheaf.org). The
+self-check covers the data folder (looked for over HTTP once chosen); the
+rest of it is not written yet. Not for multisite networks.
 
 ## What it does
 
-- **Keeps the archive outside the web root**, in a data folder of its own
-  (`opensheaf-data` next to WordPress's folder, or `OPENSHEAF_DATA_DIR`), so
-  that a file of a deposit named `run.php`, `.htaccess` or `index.html` is
-  never run or obeyed by the web server. A data folder inside the web root
-  (WordPress's folder, its content folder, the document root), or one
-  whose archive holds a web root, is neither served nor written; the data
-  folder also gets a deny-all `.htaccess` and `web.config`. This does not
-  see every layout: on shared hosting a second domain often lives inside
-  the main site's folder, which the plugin cannot tell is served (an open
-  question of the design, below).
+- **Keeps the archive outside the web root**, in a data folder the
+  administrator chooses (there is no default: on shared hosting, a folder
+  next to WordPress's is often inside another site's web root). A data
+  folder inside the web root (WordPress's folder, its content folder, the
+  document root), one whose archive holds a web root, or one found served
+  over HTTP (a file written there is asked for at the addresses where this
+  site would serve it, once the folder is chosen) is neither served nor
+  written; the data folder also gets a deny-all `.htaccess` and
+  `web.config`.
+- **Stores files under names that never run.** On the disk, every segment
+  of a path has its dots written `~2e` and its tildes `~7e`: a deposit's
+  `run.php` is `run~2ephp` and its `.htaccess` is `~2ehtaccess`, which no
+  web server runs or obeys, even in a folder it serves by mistake. The
+  archive's own names are unchanged; files on the disk with other names
+  are not part of it.
 - **Serves it** at `https://site/archive/` (the path is a setting) through a
   handler hooked on `do_parse_request`, before WordPress's rewrite rules
   and canonical redirects: the stored bytes, every output buffer discarded,
@@ -63,8 +69,13 @@ published). The self-check is not written yet.
   files' digests, and a file is sent from the one it was measured on.
 - **Keeps the Manager's password to its routes.** The routes need the
   capability `opensheaf_manage` (administrators, and the role *OpenSheaf
-  Manager*). An application password made for the Manager, or held by a
-  user whose only role is *OpenSheaf Manager*, is refused everywhere else,
+  Manager*). The Manager writes as a user of its own, whose only role is
+  *OpenSheaf Manager*, never as anyone else: WordPress's approval page
+  refuses the Manager to any other user, and refuses a request answered to
+  the Manager's origin without the Manager's `app_id`; a password made for
+  the Manager by another user is revoked when made, and refused everywhere
+  if one exists. The passwords of the Manager's user are refused everywhere
+  else,
   XML-RPC included, except where the Manager finds that password and
   revokes it (that password alone, and by the method WordPress acts on,
   overrides included). The routes answer cross-origin requests from the
@@ -80,9 +91,12 @@ published). The self-check is not written yet.
   `feed`, ..., and any first segment with a dot, such as `robots.txt`),
   and an empty one.
 
-Open questions of the design found by the audit of 2026-12-11 (the default
-data folder on shared hosting, multisite, case-folding file systems,
-administrators' passwords) are in
+- **Not on a multisite network**: activation is refused, as the network's
+  users, and their application passwords, are shared by all its sites.
+
+The questions of design found by the audits of 2026-12-11 (the data
+folder, multisite, case-folding file systems, administrators' passwords)
+were decided in
 [opensheaf.github.io#83](https://github.com/opensheaf/opensheaf.github.io/issues/83).
 
 ## Settings
@@ -91,7 +105,7 @@ Settings, OpenSheaf, or constants in `wp-config.php`, which win:
 
 | Constant | Default | |
 |---|---|---|
-| `OPENSHEAF_DATA_DIR` | `opensheaf-data` next to WordPress's folder | outside the web root |
+| `OPENSHEAF_DATA_DIR` | none: nothing is served until one is chosen | outside every web root |
 | `OPENSHEAF_PATH` | `archive` | the archive's URL below the site's |
 | `OPENSHEAF_MANAGER` | `https://manager.opensheaf.org` | origins, separated by spaces |
 
@@ -114,7 +128,8 @@ there), `WordPressStorage` is tested against the plugin too; with
 by opensheaf-js is written to the site and the Manager's connection is
 tried against it (WordPress's approval page stood in for by its REST API).
 Last, `tests/deactivate.mjs` deactivates the plugin and checks that the
-Manager's passwords are revoked and the others kept.
+Manager's passwords are revoked and the others kept, and
+`tests/multisite.sh` that activation on a network is refused.
 `WORKERS` sets Playground's PHP workers (1 by default).
 
 ## Licence
