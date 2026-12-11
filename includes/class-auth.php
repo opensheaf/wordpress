@@ -28,6 +28,7 @@ class Opensheaf_Auth {
 		$this->plugin = $plugin;
 		add_action( 'wp_authenticate_application_password_errors', array( $this, 'password_errors' ), 10, 3 );
 		add_filter( 'rest_authentication_errors', array( $this, 'rest_errors' ), 99 );
+		add_filter( 'rest_pre_dispatch', array( $this, 'dispatch_errors' ), 1, 3 );
 		add_filter( 'rest_pre_serve_request', array( $this, 'cors' ), 11, 4 );
 	}
 
@@ -96,16 +97,54 @@ class Opensheaf_Auth {
 		return 0 === strpos( $path, $prefix ) ? '/' . ltrim( substr( $path, strlen( $prefix ) ), '/' ) : $path;
 	}
 
-	private static function allowed_route( $route, $method ) {
+	/**
+	 * The method WordPress dispatches: `_method`, or the header
+	 * X-HTTP-Method-Override, win over the request's own.
+	 */
+	private static function method() {
+		// phpcs:disable WordPress.Security.ValidatedSanitizedInput, WordPress.Security.NonceVerification
+		if ( isset( $_GET['_method'] ) ) {
+			return strtoupper( (string) $_GET['_method'] );
+		}
+		if ( isset( $_SERVER['HTTP_X_HTTP_METHOD_OVERRIDE'] ) ) {
+			return strtoupper( (string) $_SERVER['HTTP_X_HTTP_METHOD_OVERRIDE'] );
+		}
+		return isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( (string) $_SERVER['REQUEST_METHOD'] ) : 'GET';
+		// phpcs:enable
+	}
+
+	/**
+	 * The routes a confined password may use: the plugin's, and, for the
+	 * Manager to find its own password and revoke it at sign-out, the
+	 * introspection and the deletion of that password ($uuid) alone.
+	 * WordPress matches routes ignoring case.
+	 */
+	private static function allowed_route( $route, $method, $uuid ) {
+		$route = strtolower( (string) $route );
 		if ( 0 === strpos( $route, '/' . Opensheaf_Rest::NS . '/' ) ) {
 			return true;
 		}
-		// Finding its own password, and revoking it at sign-out.
 		if ( 'GET' === $method && '/wp/v2/users/me/application-passwords/introspect' === $route ) {
 			return true;
 		}
-		return 'DELETE' === $method
-			&& preg_match( '#^/wp/v2/users/me/application-passwords/[0-9a-f-]{36}$#', $route );
+		return 'DELETE' === $method && is_string( $uuid ) && '' !== $uuid
+			&& '/wp/v2/users/me/application-passwords/' . strtolower( $uuid ) === $route;
+	}
+
+	/**
+	 * Checked again once WordPress has made the request it dispatches:
+	 * its route and method are those it acts on.
+	 */
+	public function dispatch_errors( $result, $server, $request ) {
+		if ( null !== $result || ! function_exists( 'rest_get_authenticated_app_password' ) ) {
+			return $result;
+		}
+		$uuid = rest_get_authenticated_app_password();
+		if ( $uuid && $this->confined( wp_get_current_user(), $uuid )
+			&& ! self::allowed_route( $request->get_route(), strtoupper( $request->get_method() ), $uuid ) ) {
+			return new WP_Error( 'opensheaf_confined', 'This application password is accepted on the routes of OpenSheaf only.', array( 'status' => 403 ) );
+		}
+		return $result;
 	}
 
 	public function rest_errors( $errors ) {
@@ -119,8 +158,7 @@ class Opensheaf_Auth {
 		if ( ! $uuid ) {
 			return $errors;
 		}
-		$method = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : 'GET';
-		if ( $this->confined( $user, $uuid ) && ! self::allowed_route( self::route(), $method ) ) {
+		if ( $this->confined( $user, $uuid ) && ! self::allowed_route( self::route(), self::method(), $uuid ) ) {
 			return new WP_Error( 'opensheaf_confined', 'This application password is accepted on the routes of OpenSheaf only.', array( 'status' => 403 ) );
 		}
 		return $errors;
@@ -135,18 +173,20 @@ class Opensheaf_Auth {
 		if ( ! $this->confined_item( $user, $item ) ) {
 			return;
 		}
-		if ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) {
+		// Only in the REST API: not over XML-RPC, nor where a plugin accepts
+		// application passwords for an API of its own.
+		if ( ! ( defined( 'REST_REQUEST' ) && REST_REQUEST ) || ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) ) {
 			$error->add( 'opensheaf_confined', 'This application password is accepted on the routes of OpenSheaf only.' );
 			return;
 		}
-		$method = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : 'GET';
-		if ( ! self::allowed_route( self::route(), $method ) ) {
+		$uuid = is_array( $item ) && isset( $item['uuid'] ) ? $item['uuid'] : null;
+		if ( ! self::allowed_route( self::route(), self::method(), $uuid ) ) {
 			$error->add( 'opensheaf_confined', 'This application password is accepted on the routes of OpenSheaf only.' );
 		}
 	}
 
 	public function cors( $served, $result, $request, $server ) {
-		if ( ! ( $request instanceof WP_REST_Request ) || 0 !== strpos( $request->get_route(), '/' . Opensheaf_Rest::NS . '/' ) ) {
+		if ( ! ( $request instanceof WP_REST_Request ) || 0 !== strpos( strtolower( $request->get_route() ), '/' . Opensheaf_Rest::NS . '/' ) ) {
 			return $served;
 		}
 		$origin = get_http_origin();

@@ -7,15 +7,21 @@
  *
  *   archive/        the archive, served by the handler
  *   staging/<op>/   the files uploaded for an operation, at their paths
+ *   staging/<op>.json  how much is staged for it
+ *   applying/<op>/  the staged files of the operation being applied, set
+ *                   aside under the lock, where no upload reaches them
  *   journal.json    the moves of the operation being applied
+ *   applied/<op>    operations applied (kept a day), refused if uploaded again
  *   revision        a counter, raised by every operation applied
  *   digests.json    SHA-256 of the files, by path, with size and time
  *   headers.json    headers given by the writer for some files
  *   lock            the lock taken while an operation is applied
  *
  * The staging folder is on the same file system as the archive, so that
- * each move is one rename(), which is atomic. No WordPress function is
- * used here, so that the tests run without it.
+ * each move is one rename(), which is atomic. Every change (uploads,
+ * discards, operations) is made under the lock, after any operation left
+ * half applied is finished. No WordPress function is used here, so that
+ * the tests run without it.
  */
 
 defined( 'OPENSHEAF_TESTING' ) || defined( 'ABSPATH' ) || exit;
@@ -32,8 +38,24 @@ class Opensheaf_Store {
 	/** Staging folders of operations never applied are removed after a day. */
 	const STALE = 86400;
 
+	/** Limits on what may be staged; see the constructor. */
+	const LIMITS = array(
+		'max_piece'      => 16777216,   // bytes of one piece, after base64
+		'max_pieces'     => 1000,       // pieces in one request
+		'max_op_bytes'   => 2147483648, // bytes staged for one operation
+		'max_op_files'   => 50000,      // files staged for one operation
+		'max_staged_ops' => 16,         // operations staged at once
+		'min_free'       => 67108864,   // bytes the disk keeps free
+	);
+
 	/** @var string */
 	public $root;
+
+	/** @var array */
+	private $limits;
+
+	/** @var array Folder listings, kept while one check runs. */
+	private $listed = array();
 
 	/** @var resource|null */
 	private $lock = null;
@@ -44,9 +66,19 @@ class Opensheaf_Store {
 	/** @var bool|null */
 	private $folds = null;
 
-	public function __construct( $root, $lock_wait = 20 ) {
+	/**
+	 * @param string $root      The data folder.
+	 * @param int    $lock_wait Seconds to wait for the lock.
+	 * @param array  $limits    Some of LIMITS, to change.
+	 */
+	public function __construct( $root, $lock_wait = 20, $limits = array() ) {
 		$this->root      = rtrim( $root, '/' );
 		$this->lock_wait = $lock_wait;
+		$this->limits    = array_merge( self::LIMITS, array_intersect_key( (array) $limits, self::LIMITS ) );
+	}
+
+	public function limit( $name ) {
+		return $this->limits[ $name ];
 	}
 
 	public function archive_dir() {
@@ -57,6 +89,15 @@ class Opensheaf_Store {
 		return $this->root . '/staging' . ( null === $op ? '' : '/' . $op );
 	}
 
+	private function applying_dir( $op = null ) {
+		return $this->root . '/applying' . ( null === $op ? '' : '/' . $op );
+	}
+
+	/** How much is staged for an operation: { bytes, files }. */
+	private function tally_file( $op ) {
+		return $this->staging_dir() . '/' . $op . '.json';
+	}
+
 	private function journal_file() {
 		return $this->root . '/journal.json';
 	}
@@ -65,6 +106,11 @@ class Opensheaf_Store {
 	 * Make the folders of the data folder. Returns an error message, or null.
 	 */
 	public function ensure() {
+		foreach ( array( $this->archive_dir(), $this->staging_dir() ) as $dir ) {
+			if ( is_link( $dir ) ) {
+				return "the folder $dir is a symbolic link";
+			}
+		}
 		foreach ( array( $this->root, $this->archive_dir(), $this->staging_dir() ) as $dir ) {
 			if ( ! is_dir( $dir ) && ! @mkdir( $dir, 0755, true ) && ! is_dir( $dir ) ) {
 				return "cannot make the folder $dir";
@@ -73,29 +119,30 @@ class Opensheaf_Store {
 		if ( ! is_writable( $this->archive_dir() ) ) {
 			return 'the folder ' . $this->archive_dir() . ' cannot be written';
 		}
+		// One file system, so that every move is a rename (PHP copies
+		// across file systems, file by file, and cannot move a folder).
+		$dev = @stat( $this->root );
+		foreach ( array( $this->archive_dir(), $this->staging_dir() ) as $dir ) {
+			$d = @stat( $dir );
+			if ( false === $dev || false === $d || $d['dev'] !== $dev['dev'] ) {
+				return "the folder $dir is on another file system than " . $this->root;
+			}
+		}
+		// Should a web server ever serve the data folder, it refuses to.
+		foreach ( array(
+			'.htaccess'  => "Require all denied\nDeny from all\n",
+			'web.config' => "<?xml version=\"1.0\"?>\n<configuration><system.webServer><authorization><deny users=\"*\" /></authorization></system.webServer></configuration>\n",
+		) as $name => $bytes ) {
+			if ( ! file_exists( $this->root . '/' . $name ) ) {
+				@file_put_contents( $this->root . '/' . $name, $bytes );
+			}
+		}
 		return null;
 	}
 
-	/**
-	 * Whether the file system folds case (macOS and Windows by default),
-	 * where two names of an archive differing only in case would be one
-	 * file (drafts/wordpress.md, section 4.6). Tested once, in staging.
-	 */
-	public function folds_case() {
-		if ( null === $this->folds ) {
-			$probe = $this->staging_dir() . '/Case-' . bin2hex( random_bytes( 4 ) );
-			if ( false === @file_put_contents( $probe, '' ) ) {
-				return false;
-			}
-			clearstatcache();
-			$this->folds = file_exists( dirname( $probe ) . '/' . strtolower( basename( $probe ) ) );
-			@unlink( $probe );
-		}
-		return $this->folds;
-	}
-
 	public function ready() {
-		return is_dir( $this->archive_dir() ) && is_dir( $this->staging_dir() );
+		return is_dir( $this->archive_dir() ) && is_dir( $this->staging_dir() )
+			&& ! is_link( $this->archive_dir() ) && ! is_link( $this->staging_dir() );
 	}
 
 	// ------------------------------------------------------------------
@@ -125,6 +172,36 @@ class Opensheaf_Store {
 			}
 		}
 		return $full;
+	}
+
+	/**
+	 * Whether a path is on the disk under its own name, each segment as
+	 * its folder lists it. A file system that folds case or Unicode
+	 * normalisation (macOS, Windows) opens `OCFL/x` for `ocfl/x`, and
+	 * Windows `ocfl./x` too; under another name than its own, a file is
+	 * neither served nor replaced.
+	 */
+	public function exact( $path, $base = null ) {
+		$dir = null === $base ? $this->archive_dir() : $base;
+		if ( '' === $path ) {
+			return is_dir( $dir );
+		}
+		foreach ( explode( '/', $path ) as $segment ) {
+			if ( ! in_array( $segment, $this->names( $dir ), true ) ) {
+				return false;
+			}
+			$dir .= '/' . $segment;
+		}
+		return true;
+	}
+
+	/** The names in a folder, kept while one check runs. */
+	private function names( $dir ) {
+		if ( ! isset( $this->listed[ $dir ] ) ) {
+			$names                = @scandir( $dir );
+			$this->listed[ $dir ] = false === $names ? array() : $names;
+		}
+		return $this->listed[ $dir ];
 	}
 
 	/**
@@ -161,21 +238,35 @@ class Opensheaf_Store {
 	 * Symbolic links are left out, as the tools leave them out.
 	 */
 	public function listing() {
-		$digests = $this->read_json( 'digests.json' );
-		$changed = false;
-		$files   = array();
+		$revision = $this->revision();
+		$digests  = $this->read_json( 'digests.json' );
+		$changed  = false;
+		$files    = array();
 		$this->walk( $this->archive_dir(), '', $files );
 		$out = array();
 		foreach ( $files as $path => $full ) {
-			$size  = filesize( $full );
-			$mtime = filemtime( $full );
+			clearstatcache( true, $full );
+			$st    = @stat( $full );
+			if ( false === $st ) {
+				continue;
+			}
 			$known = isset( $digests[ $path ] ) ? $digests[ $path ] : null;
-			if ( is_array( $known ) && $known[0] === $size && $known[1] === $mtime ) {
-				$sha = $known[2];
+			// A digest is reused only for the same file (its inode: every
+			// file moved into place is a new one), unchanged since.
+			$stamp = array( $st['size'], $st['mtime'], $st['ino'] );
+			if ( is_array( $known ) && 4 === count( $known ) && array( $known[0], $known[1], $known[3] ) === $stamp ) {
+				$sha  = $known[2];
+				$size = $st['size'];
 			} else {
-				$sha                = hash_file( 'sha256', $full );
-				$digests[ $path ]   = array( $size, $mtime, $sha );
-				$changed            = true;
+				$sha = @hash_file( 'sha256', $full );
+				$st2 = @stat( $full );
+				if ( false === $sha || false === $st2 || array( $st2['size'], $st2['mtime'], $st2['ino'] ) !== $stamp ) {
+					// Replaced while read: an operation is being applied.
+					throw new Opensheaf_Error( 'the archive changed while it was listed', 503, 'opensheaf_busy' );
+				}
+				$size             = $st['size'];
+				$digests[ $path ] = array( $st['size'], $st['mtime'], $sha, $st['ino'] );
+				$changed          = true;
 			}
 			$out[] = array(
 				'path'   => (string) $path,
@@ -189,13 +280,22 @@ class Opensheaf_Store {
 				$changed = true;
 			}
 		}
-		if ( $changed ) {
-			$this->write_json( 'digests.json', $digests );
+		// Written back only if no operation came in between, whose digests
+		// these would undo.
+		if ( $changed && $this->try_lock() ) {
+			try {
+				clearstatcache();
+				if ( $this->revision() === $revision && ! file_exists( $this->journal_file() ) ) {
+					$this->write_json( 'digests.json', $digests );
+				}
+			} finally {
+				$this->release_lock();
+			}
 		}
 		return $out;
 	}
 
-	private function walk( $dir, $prefix, &$files ) {
+	private function walk( $dir, $prefix, &$files, $strict = false ) {
 		$names = @scandir( $dir );
 		if ( false === $names ) {
 			return;
@@ -208,10 +308,13 @@ class Opensheaf_Store {
 			$full = $dir . '/' . $name;
 			$path = '' === $prefix ? $name : $prefix . '/' . $name;
 			if ( is_link( $full ) ) {
+				if ( $strict ) {
+					throw new Opensheaf_Error( 'a symbolic link: ' . Opensheaf_Paths::shown( $path ), 404, 'opensheaf_link' );
+				}
 				continue;
 			}
 			if ( is_dir( $full ) ) {
-				$this->walk( $full, $path, $files );
+				$this->walk( $full, $path, $files, $strict );
 			} elseif ( is_file( $full ) ) {
 				$files[ $path ] = $full;
 			}
@@ -253,7 +356,9 @@ class Opensheaf_Store {
 	/**
 	 * Write pieces of files into the staging folder of an operation. Each
 	 * piece is { path, offset, data (base64) }; a piece at offset 0 starts
-	 * the file again, any other must follow the bytes already there.
+	 * the file again, any other must follow the bytes already there. A
+	 * piece sent again whose bytes are already there is taken as done, so
+	 * that a request can be repeated.
 	 *
 	 * @return array The size of each file touched, by path.
 	 * @throws Opensheaf_Error
@@ -263,63 +368,143 @@ class Opensheaf_Store {
 		if ( ! is_array( $pieces ) ) {
 			throw new Opensheaf_Error( 'no pieces given', 400, 'opensheaf_bad_upload' );
 		}
-		$base = $this->staging_dir( $op );
-		if ( file_exists( $this->root . '/applied/' . $op ) ) {
-			throw new Opensheaf_Error( "the operation $op has been applied already", 409, 'opensheaf_applied' );
+		if ( count( $pieces ) > $this->limits['max_pieces'] ) {
+			throw new Opensheaf_Error( 'too many pieces in one request', 413, 'opensheaf_too_large' );
 		}
-		if ( ! is_dir( $base ) && ! @mkdir( $base, 0755, true ) && ! is_dir( $base ) ) {
-			throw new Opensheaf_Error( 'cannot make the staging folder', 500, 'opensheaf_disk' );
+		$this->take_lock();
+		try {
+			$this->recover_locked();
+			if ( file_exists( $this->root . '/applied/' . $op ) ) {
+				throw new Opensheaf_Error( "the operation $op has been applied already", 409, 'opensheaf_applied' );
+			}
+			$base = $this->staging_dir( $op );
+			if ( ! is_dir( $base ) ) {
+				$this->clean_stale();
+				if ( count( $this->staged_ops() ) >= $this->limits['max_staged_ops'] ) {
+					throw new Opensheaf_Error( 'too many operations are staged; discard some first', 507, 'opensheaf_quota' );
+				}
+				if ( ! @mkdir( $base, 0755, true ) && ! is_dir( $base ) ) {
+					throw new Opensheaf_Error( 'cannot make the staging folder', 500, 'opensheaf_disk' );
+				}
+			}
+			$tally = $this->read_json( 'staging/' . $op . '.json' ) + array( 'bytes' => 0, 'files' => 0 );
+			$sizes = array();
+			try {
+				foreach ( $pieces as $piece ) {
+					$sizes[ $this->piece( $base, $piece, $tally ) ] = null;
+				}
+			} finally {
+				$this->write_json( 'staging/' . $op . '.json', $tally );
+				@touch( $base );
+			}
+			foreach ( array_keys( $sizes ) as $path ) {
+				$full = $base . '/' . $path;
+				clearstatcache( true, $full );
+				$sizes[ $path ] = filesize( $full );
+			}
+			return $sizes;
+		} finally {
+			$this->release_lock();
 		}
-		$sizes = array();
-		foreach ( $pieces as $piece ) {
-			if ( ! is_array( $piece ) || ! isset( $piece['path'], $piece['offset'], $piece['data'] )
-				|| ! is_int( $piece['offset'] ) || $piece['offset'] < 0 || ! is_string( $piece['data'] ) ) {
-				throw new Opensheaf_Error( 'a piece needs a path, an offset and data', 400, 'opensheaf_bad_upload' );
+	}
+
+	/** One piece written; its path returned. */
+	private function piece( $base, $piece, &$tally ) {
+		if ( ! is_array( $piece ) || ! isset( $piece['path'], $piece['offset'], $piece['data'] )
+			|| ! is_int( $piece['offset'] ) || $piece['offset'] < 0 || ! is_string( $piece['data'] ) ) {
+			throw new Opensheaf_Error( 'a piece needs a path, an offset and data', 400, 'opensheaf_bad_upload' );
+		}
+		$path = Opensheaf_Paths::check( $piece['path'] );
+		if ( strlen( $piece['data'] ) > 4 * ceil( $this->limits['max_piece'] / 3 ) ) {
+			throw new Opensheaf_Error( 'a piece larger than ' . $this->limits['max_piece'] . ' bytes: ' . Opensheaf_Paths::shown( $path ), 413, 'opensheaf_too_large' );
+		}
+		$bytes = base64_decode( $piece['data'], true );
+		if ( false === $bytes ) {
+			throw new Opensheaf_Error( 'not base64: ' . Opensheaf_Paths::shown( $path ), 400, 'opensheaf_bad_upload' );
+		}
+		$full = $this->locate( $path, $base );
+		$dir  = dirname( $full );
+		if ( ! is_dir( $dir ) ) {
+			for ( $p = Opensheaf_Paths::parent( $path ); '' !== $p; $p = Opensheaf_Paths::parent( $p ) ) {
+				if ( is_file( $base . '/' . $p ) ) {
+					throw new Opensheaf_Error( 'cannot stage ' . Opensheaf_Paths::shown( $path ) . ': a file is in the way', 409, 'opensheaf_bad_upload' );
+				}
 			}
-			$path  = Opensheaf_Paths::check( $piece['path'] );
-			$bytes = base64_decode( $piece['data'], true );
-			if ( false === $bytes ) {
-				throw new Opensheaf_Error( 'not base64: ' . Opensheaf_Paths::shown( $path ), 400, 'opensheaf_bad_upload' );
-			}
-			$full = $this->locate( $path, $base );
-			$dir  = dirname( $full );
-			if ( ! is_dir( $dir ) && ! @mkdir( $dir, 0755, true ) && ! is_dir( $dir ) ) {
-				throw new Opensheaf_Error( 'cannot stage ' . Opensheaf_Paths::shown( $path ) . ': a file is in the way', 409, 'opensheaf_bad_upload' );
-			}
-			if ( is_dir( $full ) ) {
-				throw new Opensheaf_Error( 'cannot stage ' . Opensheaf_Paths::shown( $path ) . ': a folder is in the way', 409, 'opensheaf_bad_upload' );
-			}
-			clearstatcache( true, $full );
-			$have = is_file( $full ) ? filesize( $full ) : 0;
-			if ( 0 !== $piece['offset'] && $have !== $piece['offset'] ) {
-				throw new Opensheaf_Error(
-					'a piece of ' . Opensheaf_Paths::shown( $path ) . " at {$piece['offset']}, but $have bytes are staged",
-					409,
-					'opensheaf_offset'
-				);
-			}
-			$h = @fopen( $full, 0 === $piece['offset'] ? 'wb' : 'ab' );
-			if ( false === $h ) {
+			if ( ! @mkdir( $dir, 0755, true ) && ! is_dir( $dir ) ) {
 				throw new Opensheaf_Error( 'cannot stage ' . Opensheaf_Paths::shown( $path ), 500, 'opensheaf_disk' );
 			}
-			$written = fwrite( $h, $bytes );
-			fclose( $h );
-			if ( strlen( $bytes ) !== $written ) {
-				throw new Opensheaf_Error( 'the disk is full?', 507, 'opensheaf_disk' );
-			}
-			clearstatcache( true, $full );
-			$sizes[ $path ] = filesize( $full );
 		}
-		@touch( $base );
-		return $sizes;
+		if ( is_dir( $full ) ) {
+			throw new Opensheaf_Error( 'cannot stage ' . Opensheaf_Paths::shown( $path ) . ': a folder is in the way', 409, 'opensheaf_bad_upload' );
+		}
+		clearstatcache( true, $full );
+		$exists = is_file( $full );
+		$have   = $exists ? filesize( $full ) : 0;
+		$len    = strlen( $bytes );
+		$offset = $piece['offset'];
+		if ( 0 !== $offset && $have !== $offset ) {
+			// The same piece again, after it was written: nothing to do.
+			if ( $have === $offset + $len && $len > 0
+				&& file_get_contents( $full, false, null, $offset, $len ) === $bytes ) {
+				return $path;
+			}
+			throw new Opensheaf_Error(
+				'a piece of ' . Opensheaf_Paths::shown( $path ) . " at $offset, but $have bytes are staged",
+				409,
+				'opensheaf_offset'
+			);
+		}
+		$after = 0 === $offset ? $len : $have + $len;
+		$grow  = $after - $have;
+		if ( ! $exists && $tally['files'] + 1 > $this->limits['max_op_files'] ) {
+			throw new Opensheaf_Error( 'too many files staged for one operation', 507, 'opensheaf_quota' );
+		}
+		if ( $tally['bytes'] + $grow > $this->limits['max_op_bytes'] ) {
+			throw new Opensheaf_Error( 'too many bytes staged for one operation', 507, 'opensheaf_quota' );
+		}
+		$free = @disk_free_space( $base );
+		if ( false !== $free && $free - $grow < $this->limits['min_free'] ) {
+			throw new Opensheaf_Error( 'the disk is nearly full', 507, 'opensheaf_disk' );
+		}
+		$h = @fopen( $full, 0 === $offset ? 'wb' : 'ab' );
+		if ( false === $h ) {
+			throw new Opensheaf_Error( 'cannot stage ' . Opensheaf_Paths::shown( $path ), 500, 'opensheaf_disk' );
+		}
+		$written = fwrite( $h, $bytes );
+		fclose( $h );
+		$tally['bytes'] += $grow;
+		$tally['files'] += $exists ? 0 : 1;
+		if ( $len !== $written ) {
+			throw new Opensheaf_Error( 'the disk is full?', 507, 'opensheaf_disk' );
+		}
+		return $path;
+	}
+
+	/** The operations with a staging folder. */
+	private function staged_ops() {
+		$out = array();
+		foreach ( (array) @scandir( $this->staging_dir() ) as $name ) {
+			if ( is_string( $name ) && preg_match( self::OP_ID, $name ) && is_dir( $this->staging_dir( $name ) ) ) {
+				$out[] = $name;
+			}
+		}
+		return $out;
 	}
 
 	/**
-	 * Remove the staging folder of an operation not applied.
+	 * Remove the staging folder of an operation not applied. An operation
+	 * left half applied is finished first: its files are no longer staged.
 	 */
 	public function discard( $op ) {
 		$this->check_op( $op );
-		$this->remove_tree( $this->staging_dir( $op ) );
+		$this->take_lock();
+		try {
+			$this->recover_locked();
+			$this->remove_tree( $this->staging_dir( $op ) );
+			@unlink( $this->tally_file( $op ) );
+		} finally {
+			$this->release_lock();
+		}
 	}
 
 	// ------------------------------------------------------------------
@@ -335,14 +520,45 @@ class Opensheaf_Store {
 	 *   remove   paths of files to remove, once every file is written
 	 *   headers  { path: { link, immutable } } for files written
 	 *
+	 * The staged files are first set aside (applying/<op>), where no
+	 * upload or discard reaches them, then checked whole; refused, they
+	 * go back to staging.
+	 *
 	 * @return array { revision, written, removed }
 	 * @throws Opensheaf_Error
 	 */
 	public function apply( $op ) {
+		@set_time_limit( 0 );
+		@ignore_user_abort( true );
+		if ( ! is_array( $op ) || ! isset( $op['id'] ) ) {
+			throw new Opensheaf_Error( 'an operation needs id, base, write and order', 400, 'opensheaf_bad_operation' );
+		}
+		$id = $op['id'];
+		$this->check_op( $id );
 		$this->take_lock();
 		try {
 			$this->recover_locked();
-			$plan = $this->plan( $op );
+			if ( file_exists( $this->root . '/applied/' . $id ) ) {
+				throw new Opensheaf_Error( "the operation $id has been applied already", 409, 'opensheaf_applied' );
+			}
+			$aside = $this->applying_dir( $id );
+			if ( ! is_dir( $this->applying_dir() ) && ! @mkdir( $this->applying_dir(), 0755 ) && ! is_dir( $this->applying_dir() ) ) {
+				throw new Opensheaf_Error( 'cannot make the folder applying', 500, 'opensheaf_disk' );
+			}
+			if ( is_dir( $this->staging_dir( $id ) ) ) {
+				if ( ! @rename( $this->staging_dir( $id ), $aside ) ) {
+					throw new Opensheaf_Error( 'cannot set the staged files aside', 500, 'opensheaf_disk' );
+				}
+				@unlink( $this->tally_file( $id ) );
+			} elseif ( ! @mkdir( $aside, 0755 ) ) {
+				throw new Opensheaf_Error( 'cannot set the staged files aside', 500, 'opensheaf_disk' );
+			}
+			try {
+				$plan = $this->plan( $op, $aside );
+			} catch ( Opensheaf_Error $e ) {
+				$this->put_back( $id );
+				throw $e;
+			}
 			$this->write_json( 'journal.json', $plan, $this->journal_file() );
 			$this->finish( $plan );
 			$this->clean_stale();
@@ -353,6 +569,14 @@ class Opensheaf_Store {
 			);
 		} finally {
 			$this->release_lock();
+		}
+	}
+
+	/** The files of an operation refused, back in staging. */
+	private function put_back( $id ) {
+		$aside = $this->applying_dir( $id );
+		if ( is_dir( $this->staging_dir( $id ) ) || ! @rename( $aside, $this->staging_dir( $id ) ) ) {
+			$this->remove_tree( $aside );
 		}
 	}
 
@@ -372,29 +596,60 @@ class Opensheaf_Store {
 		}
 	}
 
+	/**
+	 * Under the lock: the operation of the journal finished, or the files
+	 * of one stopped before its journal was written put back in staging.
+	 */
 	private function recover_locked() {
+		clearstatcache();
 		if ( ! file_exists( $this->journal_file() ) ) {
+			foreach ( (array) @scandir( $this->applying_dir() ) as $name ) {
+				if ( is_string( $name ) && preg_match( self::OP_ID, $name ) ) {
+					$this->put_back( $name );
+				}
+			}
 			return false;
 		}
 		$plan = json_decode( (string) file_get_contents( $this->journal_file() ), true );
-		if ( ! is_array( $plan ) || ! isset( $plan['moves'], $plan['remove'], $plan['revision'] ) ) {
-			throw new Opensheaf_Error( 'the journal cannot be read: ' . $this->journal_file(), 500, 'opensheaf_journal' );
+		if ( ! is_array( $plan ) || ! isset( $plan['id'], $plan['moves'], $plan['write'], $plan['remove'], $plan['revision'] ) ) {
+			throw new Opensheaf_Error( 'the journal of the data folder cannot be read', 500, 'opensheaf_journal' );
 		}
 		$this->finish( $plan );
 		return true;
 	}
 
 	/**
-	 * Check an operation against the staged files and the archive, and
-	 * compute its moves. Nothing is changed.
+	 * The journal's operation, if one is left that cannot be finished:
+	 * { id, error }, or null.
 	 */
-	private function plan( $op ) {
+	public function stuck() {
+		if ( ! file_exists( $this->journal_file() ) ) {
+			return null;
+		}
+		try {
+			$this->recover();
+			return null;
+		} catch ( Opensheaf_Error $e ) {
+			$plan = json_decode( (string) @file_get_contents( $this->journal_file() ), true );
+			return array(
+				'id'    => is_array( $plan ) && isset( $plan['id'] ) ? (string) $plan['id'] : '?',
+				'error' => $e->getMessage(),
+			);
+		}
+	}
+
+	/**
+	 * Check an operation against its staged files, in $staged, and the
+	 * archive, and compute its moves. Nothing is changed.
+	 */
+	private function plan( $op, $staged ) {
 		if ( ! is_array( $op ) || ! isset( $op['id'], $op['base'], $op['write'], $op['order'] ) ) {
 			throw new Opensheaf_Error( 'an operation needs id, base, write and order', 400, 'opensheaf_bad_operation' );
 		}
 		$id = $op['id'];
 		$this->check_op( $id );
 		clearstatcache();
+		$this->listed = array();
 		if ( ! is_int( $op['base'] ) || $op['base'] !== $this->revision() ) {
 			throw new Opensheaf_Error(
 				'the archive has changed since revision ' . json_encode( $op['base'] ) . ' (now ' . $this->revision() . ')',
@@ -407,7 +662,9 @@ class Opensheaf_Store {
 		if ( ! is_array( $op['write'] ) || ! is_array( $op['order'] ) || ! is_array( $remove ) || ! is_array( $headers ) ) {
 			throw new Opensheaf_Error( 'write, order and remove are lists, headers an object', 400, 'opensheaf_bad_operation' );
 		}
-		$staged = $this->staging_dir( $id );
+		// Every file staged, each under its own name.
+		$files = array();
+		$this->walk( $staged, '', $files, true );
 
 		$write = array();
 		foreach ( $op['write'] as $w ) {
@@ -421,10 +678,17 @@ class Opensheaf_Store {
 			}
 			$full = $this->locate( $path, $staged );
 			clearstatcache( true, $full );
-			if ( ! is_file( $full ) || filesize( $full ) !== $w['size'] ) {
+			if ( ! isset( $files[ $path ] ) && is_file( $full ) ) {
+				// Staged under another name, which this file system holds as
+				// the same: two names of the operation differing only in case
+				// or in Unicode normalisation.
+				throw new Opensheaf_Error( 'names this file system cannot keep apart: ' . Opensheaf_Paths::shown( $path ), 409, 'opensheaf_case' );
+			}
+			if ( ! isset( $files[ $path ] ) || filesize( $full ) !== $w['size'] ) {
 				throw new Opensheaf_Error( 'not staged whole: ' . Opensheaf_Paths::shown( $path ), 409, 'opensheaf_not_staged' );
 			}
-			if ( ! hash_equals( $w['sha256'], hash_file( 'sha256', $full ) ) ) {
+			$sha = @hash_file( 'sha256', $full );
+			if ( false === $sha || ! hash_equals( $w['sha256'], $sha ) ) {
 				throw new Opensheaf_Error( 'staged with other bytes: ' . Opensheaf_Paths::shown( $path ), 409, 'opensheaf_not_staged' );
 			}
 			$write[ $path ] = array(
@@ -432,6 +696,13 @@ class Opensheaf_Store {
 				'size'   => $w['size'],
 				'sha256' => $w['sha256'],
 			);
+		}
+
+		foreach ( array_keys( $files ) as $path ) {
+			if ( ! isset( $write[ $path ] ) ) {
+				// It would come in with its folder, unchecked.
+				throw new Opensheaf_Error( 'staged but not written by the operation: ' . Opensheaf_Paths::shown( (string) $path ), 409, 'opensheaf_not_staged' );
+			}
 		}
 
 		$order = array();
@@ -465,6 +736,7 @@ class Opensheaf_Store {
 				throw new Opensheaf_Error( 'a folder, not a file, to remove: ' . Opensheaf_Paths::shown( $path ), 400, 'opensheaf_bad_operation' );
 			}
 			$this->locate( $path );
+			$this->check_name( $path );
 			$removed[ $path ] = true;
 		}
 		foreach ( $write as $path => $w ) {
@@ -483,8 +755,8 @@ class Opensheaf_Store {
 			}
 		}
 
-		if ( $this->folds_case() ) {
-			$this->check_case( array_keys( $write ) );
+		foreach ( array_keys( $write ) as $path ) {
+			$this->check_name( $path );
 		}
 
 		$given = array();
@@ -496,51 +768,34 @@ class Opensheaf_Store {
 			$given[ $path ] = self::check_headers( $h );
 		}
 
+		$this->listed = array();
 		return array(
 			'id'       => $id,
 			'revision' => $op['base'] + 1,
 			'write'    => array_values( $write ),
 			'moves'    => $this->moves( $order ),
-			'remove'   => array_keys( $removed ),
+			'remove'   => array_map( 'strval', array_keys( $removed ) ),
 			'headers'  => (object) $given,
 		);
 	}
 
 	/**
-	 * On a file system that folds case, refuse names that would fall on
-	 * one file: two files written, or a file written and one in the
-	 * archive, whose names differ only in case.
+	 * Refuse a path whose part on the disk has another name, which this
+	 * file system takes for it (`X/a` where `x/` is, on a file system
+	 * folding case): the archive would keep the old name.
 	 */
-	private function check_case( $paths ) {
-		$seen = array();
-		foreach ( $paths as $path ) {
-			$key = self::fold( $path );
-			if ( isset( $seen[ $key ] ) ) {
-				throw new Opensheaf_Error( 'names differing only in case, which this file system cannot keep apart: ' . Opensheaf_Paths::shown( $path ), 409, 'opensheaf_case' );
+	private function check_name( $path ) {
+		$dir = $this->archive_dir();
+		foreach ( explode( '/', $path ) as $segment ) {
+			if ( in_array( $segment, $this->names( $dir ), true ) ) {
+				$dir .= '/' . $segment;
+				continue;
 			}
-			$seen[ $key ] = true;
-			// Each folder on the way is listed: a name there that differs from
-			// the segment only in case would take its place.
-			$dir = $this->archive_dir();
-			foreach ( explode( '/', $path ) as $segment ) {
-				$names = @scandir( $dir );
-				if ( false === $names || in_array( $segment, $names, true ) ) {
-					$dir .= '/' . $segment;
-					continue;
-				}
-				$folded = self::fold( $segment );
-				foreach ( $names as $name ) {
-					if ( self::fold( $name ) === $folded ) {
-						throw new Opensheaf_Error( 'names differing only in case, which this file system cannot keep apart: ' . Opensheaf_Paths::shown( $path ), 409, 'opensheaf_case' );
-					}
-				}
-				break;
+			if ( file_exists( $dir . '/' . $segment ) ) {
+				throw new Opensheaf_Error( 'names this file system cannot keep apart: ' . Opensheaf_Paths::shown( $path ), 409, 'opensheaf_case' );
 			}
+			return;
 		}
-	}
-
-	private static function fold( $s ) {
-		return function_exists( 'mb_strtolower' ) ? mb_strtolower( $s, 'UTF-8' ) : strtolower( $s );
 	}
 
 	/**
@@ -570,7 +825,8 @@ class Opensheaf_Store {
 	 * one rename of that folder, when they are next to one another in the
 	 * order; otherwise each is moved alone.
 	 *
-	 * Each move is [from, to], relative to the data folder.
+	 * Each move is a path, of a file or a folder, below the operation's
+	 * folder in applying/ and below the archive.
 	 */
 	private function moves( $order ) {
 		$top = array();
@@ -593,11 +849,11 @@ class Opensheaf_Store {
 			$folder = $top[ $path ];
 			if ( null !== $folder && $whole[ $folder ] ) {
 				if ( ! isset( $done[ $folder ] ) ) {
-					$moves[]          = array( 'staging/OP/' . $folder, 'archive/' . $folder );
+					$moves[]         = (string) $folder;
 					$done[ $folder ] = true;
 				}
 			} else {
-				$moves[] = array( 'staging/OP/' . $path, 'archive/' . $path );
+				$moves[] = (string) $path;
 			}
 		}
 		return $moves;
@@ -623,29 +879,32 @@ class Opensheaf_Store {
 	/**
 	 * Carry out the moves of a plan, then the removals, then record the
 	 * digests, headers and revision. Each step can be done again: a move
-	 * whose source is gone has been made. A stop at any point leaves a
-	 * journal that the next request finishes.
+	 * whose source is gone has been made, which is checked (its files in
+	 * place, with their digests). A stop at any point leaves a journal
+	 * that the next request finishes.
 	 */
 	private function finish( $plan ) {
 		@set_time_limit( 0 );
 		@ignore_user_abort( true );
-		$op = $plan['id'];
-		foreach ( $plan['moves'] as $move ) {
-			$from = $this->root . '/' . str_replace( 'staging/OP/', 'staging/' . $op . '/', $move[0] );
-			$to   = $this->root . '/' . $move[1];
+		$op    = $plan['id'];
+		$aside = $this->applying_dir( $op );
+		foreach ( $plan['moves'] as $rel ) {
+			$from = $aside . '/' . $rel;
+			$to   = $this->archive_dir() . '/' . $rel;
 			clearstatcache();
 			if ( ! file_exists( $from ) && ! is_link( $from ) ) {
+				$this->check_moved( $plan, $rel );
 				continue;
 			}
 			$dir = dirname( $to );
 			if ( ! is_dir( $dir ) && ! @mkdir( $dir, 0755, true ) && ! is_dir( $dir ) ) {
-				throw new Opensheaf_Error( "cannot make the folder of {$move[1]}", 500, 'opensheaf_disk' );
+				throw new Opensheaf_Error( "cannot make the folder of $rel", 500, 'opensheaf_disk' );
 			}
 			if ( is_dir( $from ) && file_exists( $to ) ) {
-				throw new Opensheaf_Error( "{$move[1]} exists already; the journal is left for a person to look at", 500, 'opensheaf_journal' );
+				throw new Opensheaf_Error( "$rel exists already; the journal is left for a person to look at", 500, 'opensheaf_journal' );
 			}
 			if ( ! @rename( $from, $to ) ) {
-				throw new Opensheaf_Error( "cannot move {$move[1]} into place", 500, 'opensheaf_disk' );
+				throw new Opensheaf_Error( "cannot move $rel into place", 500, 'opensheaf_disk' );
 			}
 		}
 		foreach ( $plan['remove'] as $path ) {
@@ -669,7 +928,12 @@ class Opensheaf_Store {
 		foreach ( $plan['write'] as $w ) {
 			$full = $this->archive_dir() . '/' . $w['path'];
 			clearstatcache( true, $full );
-			$digests[ $w['path'] ] = array( $w['size'], (int) @filemtime( $full ), $w['sha256'] );
+			$st = @stat( $full );
+			if ( false === $st ) {
+				unset( $digests[ $w['path'] ] );
+			} else {
+				$digests[ $w['path'] ] = array( $w['size'], $st['mtime'], $w['sha256'], $st['ino'] );
+			}
 			if ( isset( $given[ $w['path'] ] ) && array() !== (array) $given[ $w['path'] ] ) {
 				$headers[ $w['path'] ] = (array) $given[ $w['path'] ];
 			} else {
@@ -681,16 +945,36 @@ class Opensheaf_Store {
 		$this->write_atomic( $this->root . '/revision', (string) $plan['revision'] . "\n" );
 
 		// The operation is remembered as applied, so that a late upload for
-		// it is refused, and its staging folder goes.
+		// it is refused, and its folder goes.
 		@mkdir( $this->root . '/applied', 0755 );
 		@touch( $this->root . '/applied/' . $op );
-		$this->remove_tree( $this->staging_dir( $op ) );
+		$this->remove_tree( $aside );
 		@unlink( $this->journal_file() );
+	}
+
+	/**
+	 * A move found made: the files it brings are in the archive, with the
+	 * bytes the operation gave. Otherwise they were lost, and the journal
+	 * is left for a person to look at.
+	 */
+	private function check_moved( $plan, $rel ) {
+		foreach ( $plan['write'] as $w ) {
+			if ( ! Opensheaf_Paths::below( $w['path'], $rel ) ) {
+				continue;
+			}
+			$full = $this->archive_dir() . '/' . $w['path'];
+			clearstatcache( true, $full );
+			$sha = is_file( $full ) && filesize( $full ) === $w['size'] ? @hash_file( 'sha256', $full ) : false;
+			if ( false === $sha || ! hash_equals( $w['sha256'], $sha ) ) {
+				throw new Opensheaf_Error( "the staged files of $rel are gone; the journal is left for a person to look at", 500, 'opensheaf_journal' );
+			}
+		}
 	}
 
 	private function clean_stale() {
 		$now = time();
 		foreach ( array( 'staging', 'applied' ) as $where ) {
+			// staging/<op>/ with staging/<op>.json, and applied/<op>.
 			foreach ( (array) @scandir( $this->root . '/' . $where ) as $name ) {
 				if ( '.' === $name || '..' === $name || ! is_string( $name ) ) {
 					continue;
@@ -720,6 +1004,20 @@ class Opensheaf_Store {
 			usleep( 100000 );
 		}
 		$this->lock = $h;
+	}
+
+	/** The lock if it is free now, without waiting. */
+	private function try_lock() {
+		$h = @fopen( $this->root . '/lock', 'c' );
+		if ( false === $h ) {
+			return false;
+		}
+		if ( ! flock( $h, LOCK_EX | LOCK_NB ) ) {
+			fclose( $h );
+			return false;
+		}
+		$this->lock = $h;
+		return true;
 	}
 
 	private function release_lock() {

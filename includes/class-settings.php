@@ -58,6 +58,12 @@ class Opensheaf_Settings {
 			add_settings_error( 'opensheaf_path', 'opensheaf_path', 'The path is lower-case letters, digits, dots, dashes and underscores, in segments separated by slashes.' );
 			return get_option( 'opensheaf_path', 'archive' );
 		}
+		$reserved   = Opensheaf_Plugin::RESERVED;
+		$reserved[] = strtolower( trim( rest_get_url_prefix(), '/' ) );
+		if ( in_array( explode( '/', $value )[0], $reserved, true ) ) {
+			add_settings_error( 'opensheaf_path', 'opensheaf_path', 'The path cannot start with a name of WordPress\'s own (' . esc_html( explode( '/', $value )[0] ) . ').' );
+			return get_option( 'opensheaf_path', 'archive' );
+		}
 		return $value;
 	}
 
@@ -102,6 +108,14 @@ class Opensheaf_Settings {
 		}
 		if ( ! $this->plugin->store()->ready() ) {
 			return 'The data folder ' . $this->plugin->data_dir() . ' does not exist and could not be made.';
+		}
+		$path = $this->plugin->path_problem();
+		if ( $path ) {
+			return $path . ' The archive is not served meanwhile.';
+		}
+		$stuck = $this->plugin->store()->stuck();
+		if ( $stuck ) {
+			return 'The operation ' . $stuck['id'] . ' was stopped half way and cannot be finished (' . $stuck['error'] . '); the archive answers 503 until the data folder is repaired by hand.';
 		}
 		if ( '' === (string) get_option( 'permalink_structure' ) && ! $this->nginx() ) {
 			return 'With plain permalinks, Apache never passes the archive\'s addresses to WordPress; choose another permalink structure.';

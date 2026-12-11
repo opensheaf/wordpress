@@ -80,6 +80,29 @@ function put( $s, $files, $remove = array(), $headers = array(), $order = null )
 	);
 }
 
+/** Whether the file system of a folder folds case (macOS, Windows). */
+function folds( $dir ) {
+	$probe = $dir . '/Case-' . bin2hex( random_bytes( 4 ) );
+	file_put_contents( $probe, '' );
+	clearstatcache();
+	$folds = file_exists( dirname( $probe ) . '/' . strtolower( basename( $probe ) ) );
+	unlink( $probe );
+	return $folds;
+}
+
+/** The staged files of an operation set aside, as apply() does, and its plan. */
+function plan_of( $s, $op ) {
+	$plan = new ReflectionMethod( 'Opensheaf_Store', 'plan' );
+	if ( PHP_VERSION_ID < 80100 ) {
+		$plan->setAccessible( true );
+	}
+	@mkdir( $s->root . '/applying' );
+	if ( is_dir( $s->root . '/staging/' . $op['id'] ) ) {
+		rename( $s->root . '/staging/' . $op['id'], $s->root . '/applying/' . $op['id'] );
+	}
+	return $plan->invoke( $s, $op, $s->root . '/applying/' . $op['id'] );
+}
+
 function contents( $s ) {
 	$out = array();
 	foreach ( $s->listing() as $f ) {
@@ -164,7 +187,7 @@ test(
 		same( $files, $got );
 		// Names differing only in case: kept apart, or refused where the
 		// file system folds case.
-		if ( $s->folds_case() ) {
+		if ( folds( $s->root ) ) {
 			fails( function () use ( $s ) { put( $s, array( 'x/index.html' => 'other' ) ); }, 409, 'opensheaf_case' );
 			fails( function () use ( $s ) { put( $s, array( 'X/a' => '1' ) ); }, 409, 'opensheaf_case' );
 			fails( function () use ( $s ) { put( $s, array( 'y/a' => '1', 'y/A' => '2' ) ); }, 409 );
@@ -263,11 +286,6 @@ test(
 	function () {
 		$s = store();
 		put( $s, array( 'ocfl/o/inventory.json' => 'i1', 'ocfl/o/v1/content/a' => 'a' ) );
-		$moves = null;
-		$plan  = new ReflectionMethod( 'Opensheaf_Store', 'plan' );
-		if ( PHP_VERSION_ID < 80100 ) {
-			$plan->setAccessible( true );
-		}
 		$op = 'opmoves001';
 		$files = array(
 			'ocfl/o/v2/content/b'                         => 'b',
@@ -283,20 +301,12 @@ test(
 			$write[]  = array( 'path' => $p, 'size' => strlen( $b ), 'sha256' => hash( 'sha256', $b ) );
 		}
 		$s->upload( $op, $pieces );
-		$p = $plan->invoke( $s, array( 'id' => $op, 'base' => 1, 'write' => $write, 'order' => array_keys( $files ) ) );
-		same(
-			array(
-				array( 'staging/OP/ocfl/o/v2', 'archive/ocfl/o/v2' ),
-				array( 'staging/OP/ocfl/o/extensions', 'archive/ocfl/o/extensions' ),
-				array( 'staging/OP/ocfl/o/inventory.json', 'archive/ocfl/o/inventory.json' ),
-				array( 'staging/OP/opensheaf.json', 'archive/opensheaf.json' ),
-			),
-			$p['moves']
-		);
+		$p = plan_of( $s, array( 'id' => $op, 'base' => 1, 'write' => $write, 'order' => array_keys( $files ) ) );
+		same( array( 'ocfl/o/v2', 'ocfl/o/extensions', 'ocfl/o/inventory.json', 'opensheaf.json' ), $p['moves'] );
 		// Not next to one another in the order: one by one.
 		$order = array( 'ocfl/o/v2/content/b', 'opensheaf.json', 'ocfl/o/v2/inventory.json', 'ocfl/o/extensions/opensheaf-witnesses/v2.sig', 'ocfl/o/inventory.json' );
-		$p     = $plan->invoke( $s, array( 'id' => $op, 'base' => 1, 'write' => $write, 'order' => $order ) );
-		same( array( 'staging/OP/ocfl/o/v2/content/b', 'archive/ocfl/o/v2/content/b' ), $p['moves'][0] );
+		$p     = plan_of( $s, array( 'id' => $op, 'base' => 1, 'write' => $write, 'order' => $order ) );
+		same( 'ocfl/o/v2/content/b', $p['moves'][0] );
 		same( 5, count( $p['moves'] ) );
 	}
 );
@@ -315,14 +325,10 @@ test(
 			$write[]  = array( 'path' => $p, 'size' => strlen( $b ), 'sha256' => hash( 'sha256', $b ) );
 		}
 		$s->upload( $op, $pieces );
-		$plan = new ReflectionMethod( 'Opensheaf_Store', 'plan' );
-		if ( PHP_VERSION_ID < 80100 ) {
-			$plan->setAccessible( true );
-		}
-		$p = $plan->invoke( $s, array( 'id' => $op, 'base' => 1, 'write' => $write, 'order' => array_keys( $files ), 'remove' => array( 'gone.txt' ) ) );
+		$p = plan_of( $s, array( 'id' => $op, 'base' => 1, 'write' => $write, 'order' => array_keys( $files ), 'remove' => array( 'gone.txt' ) ) );
 		file_put_contents( $s->root . '/journal.json', json_encode( $p ) );
 		// The first move made, then PHP stopped.
-		rename( $s->root . '/staging/' . $op . '/ocfl/o/v2', $s->archive_dir() . '/ocfl/o/v2' );
+		rename( $s->root . '/applying/' . $op . '/ocfl/o/v2', $s->archive_dir() . '/ocfl/o/v2' );
 		same( 'd1', file_get_contents( $s->archive_dir() . '/opensheaf.json' ) );
 		same( true, $s->recover() );
 		same( array( 'ocfl/o/inventory.json' => 'i2', 'ocfl/o/v2/content/b' => 'b', 'opensheaf.json' => 'd2' ), contents( $s ) );
@@ -354,7 +360,9 @@ test(
 		$h = fopen( $s->root . '/lock', 'c' );
 		flock( $h, LOCK_EX );
 		$other = new Opensheaf_Store( $s->root, 0 );
-		fails( function () use ( $other ) { $other->apply( array() ); }, 503, 'opensheaf_busy' );
+		fails( function () use ( $other ) { $other->apply( array( 'id' => 'oplocked01' ) ); }, 503, 'opensheaf_busy' );
+		fails( function () use ( $other ) { $other->upload( 'oplocked01', array() ); }, 503, 'opensheaf_busy' );
+		fails( function () use ( $other ) { $other->discard( 'oplocked01' ); }, 503, 'opensheaf_busy' );
 		flock( $h, LOCK_UN );
 	}
 );
@@ -487,6 +495,172 @@ test(
 		same( 'application/octet-stream', Opensheaf_Handler::type( 'x/.json' ) );
 		same( 'application/json', Opensheaf_Handler::type( 'x/a.JSON' ) );
 		same( 'image/svg+xml', Opensheaf_Handler::type( 'fig.svg' ) );
+	}
+);
+
+// ----------------------------------------------------------------------
+// Found by the audit of 2026-12-11.
+
+/** Stage files for an operation; its `write` list returned. */
+function stage( $s, $op, $files ) {
+	$pieces = array();
+	$write  = array();
+	foreach ( $files as $path => $bytes ) {
+		$pieces[] = array( 'path' => (string) $path, 'offset' => 0, 'data' => base64_encode( $bytes ) );
+		$write[]  = array( 'path' => (string) $path, 'size' => strlen( $bytes ), 'sha256' => hash( 'sha256', $bytes ) );
+	}
+	$s->upload( $op, $pieces );
+	return $write;
+}
+
+test(
+	'an operation that fails half way is never left half applied by a discard',
+	function () {
+		$s = store();
+		put( $s, array( 'o/inventory.json' => 'inv-v1', 'p/x' => 'x1' ) );
+		$op    = 'opfailing01';
+		$files = array( 'o/v2/a' => 'a2', 'o/inventory.json' => 'inv-v2', 'p/x' => 'x2' );
+		$write = stage( $s, $op, $files );
+		chmod( $s->archive_dir() . '/p', 0555 );
+		fails( function () use ( $s, $op, $write, $files ) { $s->apply( array( 'id' => $op, 'base' => 1, 'write' => $write, 'order' => array_keys( $files ) ) ); }, 500 );
+		same( true, file_exists( $s->root . '/journal.json' ), 'journal left' );
+		// The Manager discards after a failed apply: the operation is
+		// finished first, or the discard fails; it is never cut short.
+		fails( function () use ( $s, $op ) { $s->discard( $op ); }, 500 );
+		fails( function () use ( $s, $op ) { $s->upload( $op, array( array( 'path' => 'p/x', 'offset' => 0, 'data' => base64_encode( 'BAD!' ) ) ) ); }, 500 );
+		chmod( $s->archive_dir() . '/p', 0755 );
+		$s->discard( $op );
+		same( false, file_exists( $s->root . '/journal.json' ), 'journal gone' );
+		same( array( 'o/inventory.json' => 'inv-v2', 'o/v2/a' => 'a2', 'p/x' => 'x2' ), contents( $s ) );
+		same( 2, $s->revision() );
+		foreach ( $s->listing() as $f ) {
+			same( hash( 'sha256', $files[ $f['path'] ] ), $f['sha256'], $f['path'] );
+		}
+	}
+);
+
+test(
+	'a move found made is checked; files lost leave the journal',
+	function () {
+		$s     = store();
+		$op    = 'oplost0001';
+		$files = array( 'n/a' => 'a', 'n/b' => 'b' );
+		$write = stage( $s, $op, $files );
+		$p     = plan_of( $s, array( 'id' => $op, 'base' => 0, 'write' => $write, 'order' => array_keys( $files ) ) );
+		file_put_contents( $s->root . '/journal.json', json_encode( $p ) );
+		// The staged files gone, and nothing in the archive.
+		rename( $s->root . '/applying/' . $op, $s->root . '/lost' );
+		fails( function () use ( $s ) { $s->recover(); }, 500, 'opensheaf_journal' );
+		same( 0, $s->revision() );
+		same( $op, $s->stuck()['id'] );
+	}
+);
+
+test(
+	'files staged but not in the operation are refused',
+	function () {
+		$s     = store();
+		$op    = 'opunlisted1';
+		$write = stage( $s, $op, array( 'o/v2/b' => 'b', 'o/v2/unlisted.html' => '<script>x</script>' ) );
+		$one   = array( $write[0] );
+		fails( function () use ( $s, $op, $one ) { $s->apply( array( 'id' => $op, 'base' => 0, 'write' => $one, 'order' => array( 'o/v2/b' ) ) ); }, 409, 'opensheaf_not_staged' );
+		same( array(), contents( $s ) );
+		// Refused, the files are staged again, and the whole operation goes.
+		$s->apply( array( 'id' => $op, 'base' => 0, 'write' => $write, 'order' => array( 'o/v2/b', 'o/v2/unlisted.html' ) ) );
+		same( 2, count( contents( $s ) ) );
+	}
+);
+
+test(
+	'names one operation gives that the file system holds as one are refused',
+	function () {
+		$s = store();
+		if ( ! folds( $s->root ) ) {
+			put( $s, array( 'y/a' => '1', 'Y/b' => '2' ) );
+			same( array( 'Y/b' => '2', 'y/a' => '1' ), contents( $s ) );
+			return;
+		}
+		put( $s, array( 'z0' => '0' ) );
+		foreach ( array(
+			array( 'x/a' => '1', 'X/b' => '2' ),
+			array( 'y/a' => '1', 'z1' => '1', 'y/c' => '1', 'Y/b' => '2' ),
+		) as $files ) {
+			fails( function () use ( $s, $files ) { put( $s, $files ); }, 409, 'opensheaf_case' );
+			same( false, file_exists( $s->root . '/journal.json' ), 'no journal' );
+		}
+		same( array( 'z0' => '0' ), contents( $s ) );
+		same( 1, $s->revision() );
+	}
+);
+
+test(
+	'a late upload cannot change bytes once checked',
+	function () {
+		$s     = store();
+		$op    = 'oplateup01';
+		$write = stage( $s, $op, array( 'a.txt' => 'new1' ) );
+		$p     = plan_of( $s, array( 'id' => $op, 'base' => 0, 'write' => $write, 'order' => array( 'a.txt' ) ) );
+		file_put_contents( $s->root . '/journal.json', json_encode( $p ) );
+		// The upload finishes the operation before it looks at its staging.
+		fails( function () use ( $s, $op ) { $s->upload( $op, array( array( 'path' => 'a.txt', 'offset' => 0, 'data' => base64_encode( 'BAD!' ) ) ) ); }, 409, 'opensheaf_applied' );
+		same( array( 'a.txt' => 'new1' ), contents( $s ) );
+	}
+);
+
+test(
+	'a path holding staging/OP is written where it says',
+	function () {
+		$s = store();
+		put( $s, array( 'd/staging/OP/y.txt' => 'y' ) );
+		// The folder exists: the file is moved alone.
+		put( $s, array( 'd/staging/OP/x.txt' => 'x' ) );
+		same( array( 'd/staging/OP/x.txt' => 'x', 'd/staging/OP/y.txt' => 'y' ), contents( $s ) );
+	}
+);
+
+test(
+	'limits on uploads; a piece sent again is taken as done',
+	function () {
+		$s  = new Opensheaf_Store( tmpdir(), 1, array( 'max_piece' => 6, 'max_op_bytes' => 10, 'max_op_files' => 2, 'max_staged_ops' => 2, 'min_free' => 0 ) );
+		$s->ensure();
+		$pc = function ( $path, $offset, $bytes ) { return array( 'path' => $path, 'offset' => $offset, 'data' => base64_encode( $bytes ) ); };
+		fails( function () use ( $s, $pc ) { $s->upload( 'oplimits01', array( $pc( 'a', 0, '1234567' ) ) ); }, 413 );
+		$s->upload( 'oplimits01', array( $pc( 'a', 0, '123456' ) ) );
+		$s->upload( 'oplimits01', array( $pc( 'a', 6, '78' ) ) );
+		same( array( 'a' => 8 ), $s->upload( 'oplimits01', array( $pc( 'a', 6, '78' ) ) ), 'again' );
+		fails( function () use ( $s, $pc ) { $s->upload( 'oplimits01', array( $pc( 'a', 6, '79' ) ) ); }, 409, 'opensheaf_offset' );
+		fails( function () use ( $s, $pc ) { $s->upload( 'oplimits01', array( $pc( 'b', 0, '123' ) ) ); }, 507, 'opensheaf_quota' );
+		$s->upload( 'oplimits01', array( $pc( 'b', 0, '12' ) ) );
+		fails( function () use ( $s, $pc ) { $s->upload( 'oplimits01', array( $pc( 'c', 0, '' ) ) ); }, 507, 'opensheaf_quota' );
+		$s->upload( 'oplimits02', array( $pc( 'a', 0, '1' ) ) );
+		fails( function () use ( $s, $pc ) { $s->upload( 'oplimits03', array( $pc( 'a', 0, '1' ) ) ); }, 507, 'opensheaf_quota' );
+		$s->discard( 'oplimits02' );
+		$s->upload( 'oplimits03', array( $pc( 'a', 0, '1' ) ) );
+	}
+);
+
+test(
+	'a digest is not reused for a file put in place of another of the same size and time',
+	function () {
+		$s = store();
+		put( $s, array( 'a' => 'xx' ) );
+		$s->listing();
+		$full = $s->archive_dir() . '/a';
+		$t    = filemtime( $full );
+		file_put_contents( $full . '.new', 'yy' );
+		touch( $full . '.new', $t );
+		rename( $full . '.new', $full );
+		same( hash( 'sha256', 'yy' ), $s->listing()[0]['sha256'] );
+	}
+);
+
+test(
+	'served under its own name only',
+	function () {
+		list( $s, $h ) = handler();
+		same( 200, $h->respond( 'GET', '/blog/archive/ocfl/o/v1/content/x.html' )['status'] );
+		same( 404, $h->respond( 'GET', '/blog/archive/OCFL/o/v1/content/x.html' )['status'] );
+		same( 404, $h->respond( 'GET', '/blog/archive/papers/P/index.html' )['status'] );
 	}
 );
 

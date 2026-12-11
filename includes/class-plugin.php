@@ -63,7 +63,51 @@ class Opensheaf_Plugin {
 			return rtrim( OPENSHEAF_DATA_DIR, '/' );
 		}
 		$dir = (string) get_option( 'opensheaf_data_dir', '' );
-		return '' !== $dir ? rtrim( $dir, '/' ) : dirname( rtrim( ABSPATH, '/' ) ) . '/opensheaf-data';
+		return '' !== $dir ? self::normal( $dir ) : dirname( rtrim( ABSPATH, '/' ) ) . '/opensheaf-data';
+	}
+
+	/**
+	 * An absolute path written plainly: no empty, `.` or `..` segment, so
+	 * that comparing it with the web root means something before the
+	 * folder exists.
+	 */
+	public static function normal( $dir ) {
+		$out = array();
+		foreach ( explode( '/', (string) $dir ) as $segment ) {
+			if ( '' === $segment || '.' === $segment ) {
+				continue;
+			}
+			if ( '..' === $segment ) {
+				array_pop( $out );
+				continue;
+			}
+			$out[] = $segment;
+		}
+		return '/' . implode( '/', $out );
+	}
+
+	/** Names the archive's path cannot start with: WordPress's own. */
+	const RESERVED = array( 'wp-admin', 'wp-content', 'wp-includes', 'wp-json', 'wp-login.php', 'xmlrpc.php', 'wp-cron.php', 'wp-signup.php', 'wp-activate.php', 'feed', 'index.php' );
+
+	/**
+	 * What is wrong with the archive's path, or null: empty (the archive
+	 * would take every address of the site), or starting with a name of
+	 * WordPress's own (the REST API's prefix among them).
+	 */
+	public function path_problem() {
+		$path = $this->url_path();
+		if ( '' === $path ) {
+			return 'The path of the archive is empty: it would take every address of the site.';
+		}
+		$first    = strtolower( explode( '/', $path )[0] );
+		$reserved = self::RESERVED;
+		if ( function_exists( 'rest_get_url_prefix' ) ) {
+			$reserved[] = strtolower( trim( rest_get_url_prefix(), '/' ) );
+		}
+		if ( in_array( $first, $reserved, true ) ) {
+			return "The path of the archive starts with $first, which is WordPress's own.";
+		}
+		return null;
 	}
 
 	public function url_path() {
@@ -86,19 +130,42 @@ class Opensheaf_Plugin {
 	 * would serve its files itself, and might run them (section 4.4).
 	 */
 	public function inside_web_root() {
-		$data = $this->data_dir();
+		$data = self::normal( $this->data_dir() );
 		$real = realpath( $data );
 		$data = rtrim( false !== $real ? $real : $data, '/' );
-		// WordPress's folder, and the server's document root, which holds
-		// it when WordPress is installed in a subfolder.
+		// The folders written: the archive, and the staged files.
+		$written = array();
+		foreach ( array( 'archive', 'staging', 'applying' ) as $sub ) {
+			if ( is_link( "$data/$sub" ) ) {
+				return true;
+			}
+			$r         = realpath( "$data/$sub" );
+			$written[] = false !== $r ? rtrim( $r, '/' ) : "$data/$sub";
+		}
+		// WordPress's folder, its content folder, and the server's document
+		// root, which holds it when WordPress is installed in a subfolder.
 		$roots = array( ABSPATH );
+		if ( defined( 'WP_CONTENT_DIR' ) ) {
+			$roots[] = WP_CONTENT_DIR;
+		}
 		if ( ! empty( $_SERVER['DOCUMENT_ROOT'] ) ) {
 			$roots[] = (string) $_SERVER['DOCUMENT_ROOT']; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
 		}
 		foreach ( $roots as $root ) {
 			$web = realpath( $root );
-			if ( false !== $web && Opensheaf_Paths::below( $data, rtrim( $web, '/' ) ) ) {
+			if ( false === $web ) {
+				continue;
+			}
+			$web = rtrim( $web, '/' );
+			// The data folder below a web root, or a web root below a
+			// folder the plugin writes (the archive made WordPress's own).
+			if ( Opensheaf_Paths::below( $data, $web ) ) {
 				return true;
+			}
+			foreach ( $written as $w ) {
+				if ( Opensheaf_Paths::below( $web, $w ) ) {
+					return true;
+				}
 			}
 		}
 		return false;
@@ -106,7 +173,7 @@ class Opensheaf_Plugin {
 
 	public function store() {
 		if ( null === $this->store ) {
-			$this->store = new Opensheaf_Store( $this->data_dir() );
+			$this->store = new Opensheaf_Store( $this->data_dir(), 20, class_exists( 'Opensheaf_Rest' ) ? array( 'max_piece' => Opensheaf_Rest::max_piece() ) : array() );
 		}
 		return $this->store;
 	}
@@ -120,7 +187,7 @@ class Opensheaf_Plugin {
 	 * (template_redirect) and anything a theme sends.
 	 */
 	public function serve( $do, $wp = null, $extra = null ) {
-		if ( ! isset( $_SERVER['REQUEST_URI'] ) || $this->inside_web_root() ) {
+		if ( ! isset( $_SERVER['REQUEST_URI'] ) || $this->inside_web_root() || null !== $this->path_problem() ) {
 			return $do;
 		}
 		$store = $this->store();

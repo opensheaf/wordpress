@@ -87,11 +87,30 @@ test('the Manager\'s passwords are kept to the plugin\'s routes', async () => {
   assert.equal((await fetch(`${site}/wp-json/wp/v2/users/me`, { headers: auth('admin') })).status, 200);
 });
 
+test('a confined password revokes itself alone, by the method WordPress dispatches', async () => {
+  const pw = `${site}/wp-json/wp/v2/users/me/application-passwords`;
+  const uuid = async (who) => (await json(await fetch(`${pw}/introspect`, { headers: auth(who) }))).uuid;
+  const other = await uuid('admin'), own = await uuid('adminManager');
+  // Another password of its user: not deleted.
+  const d = await fetch(`${pw}/${other}`, { method: 'DELETE', headers: auth('adminManager') });
+  assert.ok([401, 403].includes(d.status), `delete another: ${d.status}`);
+  assert.equal((await fetch(`${site}/wp-json/wp/v2/users/me`, { headers: auth('admin') })).status, 200);
+  // Its own, updated through a method override: refused.
+  for (const [url, headers] of [[`${pw}/${own}?_method=POST`, {}], [`${pw}/${own}`, { 'x-http-method-override': 'POST' }]]) {
+    const r = await fetch(url, { method: 'DELETE', headers: { ...auth('adminManager'), ...headers, 'content-type': 'application/json' }, body: '{"name":"renamed"}' });
+    assert.ok([401, 403].includes(r.status), `override: ${r.status}`);
+  }
+  assert.equal(await uuid('adminManager'), own);
+});
+
 test('CORS: the plugin\'s routes answer the Manager\'s origin only', async () => {
   const ok = await fetch(api('archive'), { headers: { ...auth('manager'), origin: MANAGER } });
   assert.equal(ok.headers.get('access-control-allow-origin'), MANAGER);
   const no = await fetch(api('archive'), { headers: { ...auth('manager'), origin: 'https://evil.example' } });
   assert.equal(no.headers.get('access-control-allow-origin'), null);
+  // WordPress matches routes ignoring case; so does the check.
+  const upper = await fetch(`${site}/wp-json/OPENSHEAF/v1/archive`, { headers: { ...auth('admin'), origin: 'https://evil.example' } });
+  assert.equal(upper.headers.get('access-control-allow-origin'), null);
 });
 
 test('an operation is applied, then served byte for byte', async () => {

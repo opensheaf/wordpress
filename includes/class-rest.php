@@ -82,6 +82,9 @@ class Opensheaf_Rest {
 	}
 
 	private function store() {
+		if ( $this->plugin->inside_web_root() ) {
+			throw new Opensheaf_Error( 'the data folder is inside the web root, where its files could be run; see Settings, OpenSheaf', 503, 'opensheaf_not_ready' );
+		}
 		$store = $this->plugin->store();
 		if ( ! $store->ready() ) {
 			throw new Opensheaf_Error( 'the archive folder is not set up; see Settings, OpenSheaf', 503, 'opensheaf_not_ready' );
@@ -183,7 +186,7 @@ class Opensheaf_Rest {
 	 * can carry here: a third below post_max_size, for base64 and JSON.
 	 */
 	public static function max_piece() {
-		$post = wp_convert_hr_to_bytes( (string) ini_get( 'post_max_size' ) );
+		$post = function_exists( 'wp_convert_hr_to_bytes' ) ? wp_convert_hr_to_bytes( (string) ini_get( 'post_max_size' ) ) : 0;
 		if ( $post <= 0 ) {
 			$post = 8 << 20;
 		}

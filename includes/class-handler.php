@@ -134,7 +134,10 @@ class Opensheaf_Handler {
 			$path = '' === $path ? 'index.html' : $path . '/index.html';
 		}
 		$full = $this->store->file( $path );
-		if ( null === $full ) {
+		// Under its own name only: where the file system folds case,
+		// `OCFL/x` opens `ocfl/x`, which is in the storage root by its own
+		// name and not by that one.
+		if ( null === $full || ! $this->store->exact( $path ) ) {
 			return $this->error( 404 );
 		}
 		return $this->file( $method, $path, $full, $request );

@@ -24,7 +24,12 @@ published). The self-check is not written yet.
   (`opensheaf-data` next to WordPress's folder, or `OPENSHEAF_DATA_DIR`), so
   that a file of a deposit named `run.php`, `.htaccess` or `index.html` is
   never run or obeyed by the web server. A data folder inside the web root
-  is refused.
+  (WordPress's folder, its content folder, the document root), or one
+  whose archive holds a web root, is neither served nor written; the data
+  folder also gets a deny-all `.htaccess` and `web.config`. This does not
+  see every layout: on shared hosting a second domain often lives inside
+  the main site's folder, which the plugin cannot tell is served (an open
+  question of the design, below).
 - **Serves it** at `https://site/archive/` (the path is a setting) through a
   handler hooked on `do_parse_request`, before WordPress's rewrite rules
   and canonical redirects: the stored bytes, every output buffer discarded,
@@ -38,19 +43,37 @@ published). The self-check is not written yet.
   revision), `file`, `upload` (pieces of files, staged on the same file
   system), `apply` (an operation: the files to write with their sizes and
   digests, their order, the files to remove, the revision it was computed
-  on). An operation is checked whole before anything moves; files are
-  moved into place with `rename()`, a new folder in one rename; removals
-  come last. A journal lets the next request finish an operation that a
-  stopped request left half done. An operation on an old revision is
-  refused, and the Manager carries it out again on the new state.
+  on). Uploads, discards and operations are made under one lock. An
+  operation's staged files are first set aside, where no upload reaches
+  them, then checked whole before anything moves (each file's size and
+  digest, no staged file it does not write); files are moved into place
+  with `rename()`, a new folder in one rename; removals come last. A
+  journal lets the next request finish an operation that a stopped request
+  left half done; a move found made is checked against the operation's
+  digests, and an operation that cannot be finished is reported in the
+  settings. An operation on an old revision is refused, and the Manager
+  carries it out again on the new state. Uploads are limited (a piece, the
+  bytes and files of an operation, the operations staged, the disk's free
+  space).
 - **Keeps the Manager's password to its routes.** The routes need the
   capability `opensheaf_manage` (administrators, and the role *OpenSheaf
   Manager*). An application password made for the Manager, or held by a
   user whose only role is *OpenSheaf Manager*, is refused everywhere else,
-  XML-RPC included, except where the Manager finds and revokes it. The
-  routes answer cross-origin requests from the Manager's origin only.
-- **Refuses names that differ only in case** on a file system that folds
-  case.
+  XML-RPC included, except where the Manager finds that password and
+  revokes it (that password alone, and by the method WordPress acts on,
+  overrides included). The routes answer cross-origin requests from the
+  Manager's origin only.
+- **Keeps names apart as the file system cannot**: where it folds case or
+  Unicode normalisation (macOS, Windows), a name of an operation that the
+  disk holds under another name is refused, and a file is served under its
+  own name only (`/archive/OCFL/...` is not `/archive/ocfl/...`).
+- **Refuses archive paths of WordPress's own** (`wp-json`, `wp-admin`,
+  ...), and an empty one.
+
+Open questions of the design found by the audit of 2026-12-11 (the default
+data folder on shared hosting, multisite, case-folding file systems,
+administrators' passwords) are in
+[opensheaf.github.io#83](https://github.com/opensheaf/opensheaf.github.io/issues/83).
 
 ## Settings
 
