@@ -9,6 +9,9 @@
  *   its own, whose only role is `opensheaf_manager`; its passwords are
  *   accepted on the plugin's routes only, and on the routes the Manager
  *   needs to find and revoke its own password.
+ * - The answer of the approval page reaches the Manager through the
+ *   plugin's route connect, which puts the password in the fragment of
+ *   the Manager's address, never sent to the Manager's host.
  * - Never as anyone else (opensheaf.github.io#83): a password made for
  *   the Manager (its app_id is MANAGER_APP_ID) by any other user is
  *   refused everywhere, and WordPress's approval page refuses to make
@@ -106,14 +109,19 @@ class Opensheaf_Auth {
 	private function approval_problems( $request, $user ) {
 		$app_id  = isset( $request['app_id'] ) ? (string) $request['app_id'] : '';
 		$to      = isset( $request['success_url'] ) ? (string) $request['success_url'] : '';
-		$origin  = strtolower( (string) preg_replace( '#^(https?://[^/]+).*$#i', '$1', $to ) );
-		$manager = '' !== $to && in_array( $origin, array_map( 'strtolower', $this->plugin->manager_origins() ), true );
+		$relayed = null !== $this->plugin->relayed_target( $to );
+		$direct  = null !== $this->plugin->manager_target( $to );
 		$out     = array();
-		if ( $manager && self::MANAGER_APP_ID !== $app_id ) {
+		if ( ( $relayed || $direct ) && self::MANAGER_APP_ID !== $app_id ) {
 			$out['opensheaf_app_id'] = 'A request answered to the OpenSheaf Manager must come from the Manager itself (its app_id is missing): it is not approved.';
 		}
-		if ( ( $manager || self::MANAGER_APP_ID === $app_id ) && ! self::managers_user( $user ) ) {
+		if ( ( $relayed || $direct || self::MANAGER_APP_ID === $app_id ) && ! self::managers_user( $user ) ) {
 			$out['opensheaf_not_managers_user'] = 'The OpenSheaf Manager is approved only by the user made for it, whose only role is OpenSheaf Manager: log out, and log in as that user. A password of yours would open the whole site.';
+		}
+		if ( ( $direct || self::MANAGER_APP_ID === $app_id ) && ! $relayed ) {
+			// Straight to the Manager, the password would be in the query
+			// string of a request to the Manager's host, which may log it.
+			$out['opensheaf_not_relayed'] = 'The answer to the OpenSheaf Manager goes through this site (its route opensheaf/v1/connect), which hands the password on out of sight of the Manager\'s host: update the Manager, or reload it.';
 		}
 		return $out;
 	}

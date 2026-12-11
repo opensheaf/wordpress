@@ -81,6 +81,15 @@ rest of it is not written yet. Not for multisite networks.
   overrides included). The routes answer cross-origin requests from the
   Manager's origin only, and never as JSONP. Deactivating or removing the
   plugin revokes those passwords, which nothing would confine any more.
+- **Hands the password to the Manager out of sight of its host.** WordPress
+  returns a new application password in the query string of the approval's
+  `success_url`, which the browser would send to the Manager's host. The
+  Manager's `success_url` is the plugin's public route
+  `opensheaf/v1/connect?to=<the Manager's address>`, which redirects (303,
+  `no-store`, no referrer) to the Manager with the login and password in
+  the fragment, never sent to a server; it redirects only to the Manager's
+  origins. The approval page refuses a request from the Manager that does
+  not come back through it.
 - **Keeps names apart as the file system cannot**: where it folds case or
   Unicode normalisation (macOS, Windows), a name of an operation that the
   disk holds under another name is refused, and a file is served under its

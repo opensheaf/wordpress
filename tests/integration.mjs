@@ -128,8 +128,13 @@ test('the approval page: the Manager approved only by its own user, and only wit
     const r = await fetch(`${site}/wp-admin/authorize-application.php?${new URLSearchParams(params)}`, { headers: { cookie: await login(who) } });
     return r.text();
   };
-  const manager = { app_name: 'OpenSheaf Manager', app_id: '5d1c3f8a-0b7e-4c52-9a61-0f3e2b8d4c17', success_url: `${MANAGER}/` };
+  const relay = `${api('connect')}?to=${encodeURIComponent(`${MANAGER}/`)}`;
+  const manager = { app_name: 'OpenSheaf Manager', app_id: '5d1c3f8a-0b7e-4c52-9a61-0f3e2b8d4c17', success_url: relay, reject_url: `${MANAGER}/` };
   assert.match(await page('managerLogin', manager), /name="approve"/, 'the Manager\'s user may approve');
+  // Straight to the Manager, the password would reach its host in the query string.
+  const direct = await page('managerLogin', { ...manager, success_url: `${MANAGER}/` });
+  assert.doesNotMatch(direct, /name="approve"/);
+  assert.match(direct, /goes through this site/);
   const admin = await page('adminLogin', manager);
   assert.doesNotMatch(admin, /name="approve"/);
   assert.match(admin, /only by the user made for it/);
@@ -146,6 +151,25 @@ test('the settings page: the data folder, looked for over HTTP', async () => {
   assert.equal(r.status, 200);
   assert.match(html, /<code>\/opensheaf-data<\/code>/);
   assert.match(html, /Not served at the \d+ addresses of this site/);
+});
+
+test('the route connect sends the answer on to the Manager, in the fragment', async () => {
+  const q = new URLSearchParams({ to: `${MANAGER}/?keep=1#old`, site_url: site, user_login: 'manager', password: 'abcd efgh' });
+  const r = await fetch(`${api('connect')}?${q}`, { redirect: 'manual' });
+  assert.equal(r.status, 303);
+  const to = new URL(r.headers.get('location'));
+  assert.equal(to.origin + to.pathname + to.search, `${MANAGER}/?keep=1`);
+  const h = new URLSearchParams(to.hash.slice(1));
+  assert.deepEqual([h.get('site_url'), h.get('user_login'), h.get('password')], [site, 'manager', 'abcd efgh']);
+  assert.equal(r.headers.get('referrer-policy'), 'no-referrer');
+  assert.match(r.headers.get('cache-control'), /no-store/);
+  // Nowhere else: the route would carry passwords to anyone.
+  for (const bad of ['https://evil.example/', 'https://manager.opensheaf.org.evil.example/', 'javascript:alert(1)', `https://x@${MANAGER.slice(8)}/`]) {
+    const b = await fetch(`${api('connect')}?${new URLSearchParams({ to: bad, site_url: site, user_login: 'manager', password: 'p' })}`, { redirect: 'manual' });
+    assert.equal(b.status, 400, bad);
+  }
+  const none = await fetch(`${api('connect')}?${new URLSearchParams({ to: `${MANAGER}/` })}`, { redirect: 'manual' });
+  assert.equal(none.status, 400);
 });
 
 test('a password for the Manager made by an administrator through the API is revoked at once', async () => {

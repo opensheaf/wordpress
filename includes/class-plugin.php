@@ -213,6 +213,43 @@ class Opensheaf_Plugin {
 		return array_values( array_filter( preg_split( '/\s+/', (string) $s ) ) );
 	}
 
+	/**
+	 * An address of the Manager (one of its origins, http(s), no login),
+	 * without its fragment; or null.
+	 */
+	public function manager_target( $url ) {
+		$u = wp_parse_url( (string) $url );
+		if ( ! is_array( $u ) || ! isset( $u['scheme'], $u['host'] ) || isset( $u['user'] ) || isset( $u['pass'] )
+			|| ! in_array( strtolower( $u['scheme'] ), array( 'https', 'http' ), true ) ) {
+			return null;
+		}
+		$origin = strtolower( $u['scheme'] . '://' . $u['host'] ) . ( isset( $u['port'] ) ? ':' . $u['port'] : '' );
+		if ( ! in_array( $origin, array_map( 'strtolower', $this->manager_origins() ), true ) ) {
+			return null;
+		}
+		$path = isset( $u['path'] ) ? $u['path'] : '/';
+		return $origin . $path . ( isset( $u['query'] ) ? '?' . $u['query'] : '' );
+	}
+
+	/**
+	 * The Manager's address a success_url goes to through the route
+	 * connect of this site, or null when it does not go through it.
+	 */
+	public function relayed_target( $url ) {
+		$u    = wp_parse_url( (string) $url );
+		$home = wp_parse_url( home_url( '/' ) );
+		if ( ! is_array( $u ) || ! isset( $u['host'] ) || ! is_array( $home ) || strtolower( $u['host'] ) !== strtolower( (string) $home['host'] ) ) {
+			return null;
+		}
+		$q = array();
+		parse_str( isset( $u['query'] ) ? $u['query'] : '', $q );
+		$route = isset( $q['rest_route'] ) ? (string) $q['rest_route'] : ( isset( $u['path'] ) ? (string) $u['path'] : '' );
+		if ( ! preg_match( '#/' . Opensheaf_Rest::NS . '/connect/?$#i', $route ) || ! isset( $q['to'] ) || ! is_string( $q['to'] ) ) {
+			return null;
+		}
+		return $this->manager_target( $q['to'] );
+	}
+
 	/** The base URL of the archive (section 3), ending with a slash. */
 	public function public_url() {
 		return home_url( '/' . $this->url_path() . '/' );

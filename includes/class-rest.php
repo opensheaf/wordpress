@@ -42,6 +42,17 @@ class Opensheaf_Rest {
 
 	public function routes() {
 		$can = array( $this, 'can' );
+		// WordPress's approval page comes back here with the password in
+		// the query string; it goes on to the Manager in the fragment.
+		register_rest_route(
+			self::NS,
+			'/connect',
+			array(
+				'methods'             => 'GET',
+				'callback'            => array( $this, 'connect' ),
+				'permission_callback' => '__return_true',
+			)
+		);
 		register_rest_route(
 			self::NS,
 			'/archive',
@@ -153,6 +164,34 @@ class Opensheaf_Rest {
 		$response->header( 'Cache-Control', 'no-store' );
 		$response->file = $full;
 		return $response;
+	}
+
+	/**
+	 * The answer of WordPress's approval page, sent on to the Manager with
+	 * the login and the password in the fragment of its address, which a
+	 * browser never sends to a server: the Manager's host never sees them
+	 * (drafts/wordpress.md, section 5.2). Only to the Manager's origins,
+	 * lest the route carry passwords anywhere else; the site's own log,
+	 * which saw the query string, is that of the site that made them.
+	 */
+	public function connect( WP_REST_Request $request ) {
+		$to = $this->plugin->manager_target( (string) $request->get_param( 'to' ) );
+		if ( null === $to ) {
+			return new WP_Error( 'opensheaf_bad_target', 'The answer goes to the OpenSheaf Manager only.', array( 'status' => 400 ) );
+		}
+		$answer = array();
+		foreach ( array( 'site_url', 'user_login', 'password' ) as $name ) {
+			$value = $request->get_param( $name );
+			if ( ! is_string( $value ) || '' === $value ) {
+				return new WP_Error( 'opensheaf_no_answer', 'No approval to send on.', array( 'status' => 400 ) );
+			}
+			$answer[ $name ] = $value;
+		}
+		$r = new WP_REST_Response( null, 303 );
+		$r->header( 'Location', $to . '#' . http_build_query( $answer, '', '&', PHP_QUERY_RFC3986 ) );
+		$r->header( 'Cache-Control', 'no-store' );
+		$r->header( 'Referrer-Policy', 'no-referrer' );
+		return $r;
 	}
 
 	public function serve_bytes( $served, $result, $request, $server ) {
