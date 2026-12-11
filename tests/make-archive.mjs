@@ -31,7 +31,11 @@ const env = environment({
                   write: async (f, name, t) => exported.set(`${f}/${name}`, t) && `${f}/${name}`, read: async (p) => exported.get(p) },
 });
 const m = new MemoryStorage();
-await init(m, env, { name: 'Papers on a WordPress site', baseUrl: "https://papers.example/archive/", curator: 'Doe, Jane',
+// The archive's own address on the site (the plugin's default path), in
+// https, which the schemas require of a base URL: exact on a real site; on
+// a site tried locally over http only the scheme differs.
+const baseUrl = new URL('archive/', site.replace(/\/*$/, '/')).href.replace(/^http:/, 'https:');
+await init(m, env, { name: 'Papers on a WordPress site', baseUrl, curator: 'Doe, Jane',
                      newOwner: true, export: '/keys', yes: true, cost: { opslimit: 1, memlimit: 8192 } }, '/archive');
 const r = await carryOut(m, env, 'deposit', { 'This deposit': NEW_PAPER, Label: 'first', Title: 'A paper on a WordPress site',
                                              Authors: 'Doe, Jane', Licence: 'CC BY 4.0 (cc-by-4.0)' },
