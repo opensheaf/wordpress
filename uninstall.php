@@ -13,6 +13,7 @@ require_once __DIR__ . '/includes/class-rest.php';
 require_once __DIR__ . '/includes/class-auth.php';
 require_once __DIR__ . '/includes/class-plugin.php';
 
+Opensheaf_Auth::revoke_all();
 Opensheaf_Auth::remove_roles();
 delete_option( 'opensheaf_path' );
 delete_option( 'opensheaf_manager' );

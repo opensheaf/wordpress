@@ -29,8 +29,12 @@ class Opensheaf_Plugin {
 	/** @var Opensheaf_Store|null */
 	private $store = null;
 
+	/** @var string The plugin's file, as WordPress names it (opensheaf/opensheaf.php). */
+	public static $basename = '';
+
 	public static function boot( $file ) {
 		self::$instance = new self();
+		self::$basename = plugin_basename( $file );
 		register_activation_hook( $file, array( __CLASS__, 'activate' ) );
 		register_deactivation_hook( $file, array( __CLASS__, 'deactivate' ) );
 		add_filter( 'do_parse_request', array( self::$instance, 'serve' ), 0, 3 );
@@ -52,7 +56,10 @@ class Opensheaf_Plugin {
 
 	public static function deactivate() {
 		// The roles stay, so that a user made for the Manager keeps them
-		// across a deactivation; uninstall.php removes them.
+		// across a deactivation; uninstall.php removes them. The Manager's
+		// passwords go: with the plugin off, nothing keeps them to its
+		// routes, and one of an administrator would open the whole site.
+		Opensheaf_Auth::revoke_all();
 	}
 
 	// ------------------------------------------------------------------
@@ -87,7 +94,7 @@ class Opensheaf_Plugin {
 	}
 
 	/** Names the archive's path cannot start with: WordPress's own. */
-	const RESERVED = array( 'wp-admin', 'wp-content', 'wp-includes', 'wp-json', 'wp-login.php', 'xmlrpc.php', 'wp-cron.php', 'wp-signup.php', 'wp-activate.php', 'feed', 'index.php' );
+	const RESERVED = array( 'wp-admin', 'wp-content', 'wp-includes', 'wp-json', 'feed', 'embed', 'comments', 'search', 'author', 'page', 'sitemap' );
 
 	/**
 	 * What is wrong with the archive's path, or null: empty (the archive
@@ -104,8 +111,8 @@ class Opensheaf_Plugin {
 		if ( function_exists( 'rest_get_url_prefix' ) ) {
 			$reserved[] = strtolower( trim( rest_get_url_prefix(), '/' ) );
 		}
-		if ( in_array( $first, $reserved, true ) ) {
-			return "The path of the archive starts with $first, which is WordPress's own.";
+		if ( in_array( $first, $reserved, true ) || false !== strpos( $first, '.' ) ) {
+			return "The path of the archive starts with $first, which is WordPress's own, or the name of a file (robots.txt, wp-sitemap.xml, favicon.ico, ...).";
 		}
 		return null;
 	}

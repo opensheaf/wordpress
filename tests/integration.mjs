@@ -65,6 +65,10 @@ test('the routes need the capability', async () => {
   const a = await archive('admin');
   assert.equal(typeof a.revision, 'number');
   assert.equal(a.base, `${site}/archive/`);
+  assert.ok(Number.isInteger(a.maxPiece) && Number.isInteger(a.maxPieces), 'the limits of an upload');
+  // No JSONP: a script tag would read it from any origin.
+  const j = await fetch(`${api('archive')}?_jsonp=cb`, { headers: auth('admin') });
+  assert.equal(j.status, 400);
 });
 
 test('the Manager\'s passwords are kept to the plugin\'s routes', async () => {

@@ -64,6 +64,7 @@ function put( $s, $files, $remove = array(), $headers = array(), $order = null )
 	$pieces = array();
 	$write  = array();
 	foreach ( $files as $path => $bytes ) {
+		$path     = (string) $path;
 		$pieces[] = array( 'path' => $path, 'offset' => 0, 'data' => base64_encode( $bytes ) );
 		$write[]  = array( 'path' => $path, 'size' => strlen( $bytes ), 'sha256' => hash( 'sha256', $bytes ) );
 	}
@@ -73,7 +74,7 @@ function put( $s, $files, $remove = array(), $headers = array(), $order = null )
 			'id'      => $op,
 			'base'    => $s->revision(),
 			'write'   => $write,
-			'order'   => null === $order ? array_keys( $files ) : $order,
+			'order'   => null === $order ? array_map( 'strval', array_keys( $files ) ) : $order,
 			'remove'  => $remove,
 			'headers' => $headers,
 		)
@@ -177,6 +178,11 @@ test(
 	function () {
 		$s     = store();
 		$names = array( 'ocfl/0=ocfl_1.1', 'ocfl/ab/sheaf%3aabc/0=ocfl_object_1.1', 'x/.htaccess', 'x/run.php', 'x/Index.html', "x/caf\u{e9}" );
+		if ( ! class_exists( 'Normalizer' ) ) {
+			// Without intl, NFC cannot be checked: only ASCII names are written.
+			fails( function () use ( $s ) { put( $s, array( "x/caf\u{e9}" => '1' ) ); }, 400, 'opensheaf_bad_path' );
+			array_pop( $names );
+		}
 		$files = array();
 		foreach ( $names as $k => $n ) {
 			$files[ $n ] = "file $k";
@@ -661,6 +667,116 @@ test(
 		same( 200, $h->respond( 'GET', '/blog/archive/ocfl/o/v1/content/x.html' )['status'] );
 		same( 404, $h->respond( 'GET', '/blog/archive/OCFL/o/v1/content/x.html' )['status'] );
 		same( 404, $h->respond( 'GET', '/blog/archive/papers/P/index.html' )['status'] );
+	}
+);
+
+// ----------------------------------------------------------------------
+// Found by the second audit of 2026-12-11.
+
+test(
+	'a name of digits only, at the top',
+	function () {
+		$s = store();
+		put( $s, array( '2024' => 'y', '0' => 'z', 'a/7' => 'x' ) );
+		same( array( '0' => 'z', '2024' => 'y', 'a/7' => 'x' ), contents( $s ) );
+		put( $s, array( '2025' => 'w' ), array( '2024' ) );
+		same( array( '0', '2025', 'a/7' ), array_map( function ( $f ) { return $f['path']; }, $s->listing() ) );
+	}
+);
+
+test(
+	'the listing in byte order of the paths, with the revision it was taken at',
+	function () {
+		$s = store();
+		put( $s, array( 'a/b' => '1', 'a.txt' => '2', 'a-c' => '3' ) );
+		same( array( 'a-c', 'a.txt', 'a/b' ), array_map( function ( $f ) { return $f['path']; }, $s->listing() ) );
+		same( 1, $s->listed_revision );
+		// During an operation (its journal written), a listing is refused.
+		file_put_contents( $s->root . '/journal.json', '{}' );
+		fails( function () use ( $s ) { $s->listing(); }, 503, 'opensheaf_busy' );
+		unlink( $s->root . '/journal.json' );
+	}
+);
+
+test(
+	'two versions of a file written in one second have two ETags',
+	function () {
+		$s = store();
+		put( $s, array( 'p/index.html' => 'AAAA' ) );
+		$h  = new Opensheaf_Handler( $s, '/' );
+		$e1 = $h->respond( 'GET', '/p/index.html' )['headers']['ETag'];
+		put( $s, array( 'p/index.html' => 'BBBB' ) );
+		$e2 = $h->respond( 'GET', '/p/index.html' )['headers']['ETag'];
+		same( true, $e1 !== $e2, 'ETags differ' );
+		same( 200, $h->respond( 'GET', '/p/index.html', array( 'if-none-match' => $e1 ) )['status'] );
+		same( 200, $h->respond( 'GET', '/p/index.html', array( 'range' => 'bytes=2-', 'if-range' => $e1 ) )['status'] );
+		$a = $h->respond( 'GET', '/p/index.html' );
+		same( 'BBBB', stream_get_contents( $a['handle'] ) );
+	}
+);
+
+test(
+	'an applied operation says at which revision; a request sent again whole is taken as done',
+	function () {
+		$s      = store();
+		$pieces = array(
+			array( 'path' => 'a', 'offset' => 0, 'data' => base64_encode( '1234' ) ),
+			array( 'path' => 'a', 'offset' => 4, 'data' => base64_encode( '5678' ) ),
+		);
+		$s->upload( 'opagain001', $pieces );
+		same( array( 'a' => 8 ), $s->upload( 'opagain001', $pieces ), 'again' );
+		$op = array( 'id' => 'opagain001', 'base' => 0, 'write' => array( array( 'path' => 'a', 'size' => 8, 'sha256' => hash( 'sha256', '12345678' ) ) ), 'order' => array( 'a' ) );
+		$s->apply( $op );
+		$e = fails( function () use ( $s, $op ) { $s->apply( $op ); }, 409, 'opensheaf_applied' );
+		same( array( 'revision' => 1 ), $e->data );
+	}
+);
+
+test(
+	'paths too long or too deep; folders count against the quota',
+	function () {
+		$s  = new Opensheaf_Store( tmpdir(), 1, array( 'max_op_files' => 5, 'min_free' => 0 ) );
+		$s->ensure();
+		$pc = function ( $path ) { return array( 'path' => $path, 'offset' => 0, 'data' => base64_encode( 'x' ) ); };
+		fails( function () use ( $s, $pc ) { $s->upload( 'opdeep0001', array( $pc( str_repeat( 'd/', 32 ) . 'f' ) ) ); }, 400, 'opensheaf_bad_path' );
+		fails( function () use ( $s, $pc ) { $s->upload( 'opdeep0001', array( $pc( str_repeat( 'n', 1025 ) ) ) ); }, 400, 'opensheaf_bad_path' );
+		$s->upload( 'opdeep0001', array( $pc( 'a/b/f' ) ) );
+		fails( function () use ( $s, $pc ) { $s->upload( 'opdeep0001', array( $pc( 'c/d/e/f' ) ) ); }, 507, 'opensheaf_quota' );
+	}
+);
+
+test(
+	'an idle staged operation makes way for a new one',
+	function () {
+		$s  = new Opensheaf_Store( tmpdir(), 1, array( 'max_staged_ops' => 2, 'min_free' => 0 ) );
+		$s->ensure();
+		$pc = array( array( 'path' => 'a', 'offset' => 0, 'data' => base64_encode( 'x' ) ) );
+		$s->upload( 'opidle0001', $pc );
+		$s->upload( 'opidle0002', $pc );
+		fails( function () use ( $s, $pc ) { $s->upload( 'opidle0003', $pc ); }, 507, 'opensheaf_quota' );
+		touch( $s->root . '/staging/opidle0001', time() - Opensheaf_Store::IDLE - 1 );
+		$s->upload( 'opidle0003', $pc );
+		same( false, is_dir( $s->root . '/staging/opidle0001' ), 'the idle one went' );
+		same( true, is_dir( $s->root . '/staging/opidle0002' ) );
+	}
+);
+
+test(
+	'an operation that cannot be finished is not tried again by every reader',
+	function () {
+		$s = store();
+		file_put_contents( $s->root . '/journal.json', 'not json' );
+		fails( function () use ( $s ) { $s->recover(); }, 500, 'opensheaf_journal' );
+		same( true, file_exists( $s->root . '/journal-failed.json' ) );
+		// Within the back-off, a reader is answered at once, without the lock.
+		$h = fopen( $s->root . '/lock', 'c' );
+		flock( $h, LOCK_EX );
+		$t = microtime( true );
+		fails( function () use ( $s ) { $s->recover(); }, 500, 'opensheaf_journal' );
+		same( true, microtime( true ) - $t < 0.5, 'no wait for the lock' );
+		flock( $h, LOCK_UN );
+		unlink( $s->root . '/journal.json' );
+		same( false, $s->recover() );
 	}
 );
 

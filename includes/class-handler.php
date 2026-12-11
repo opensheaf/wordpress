@@ -144,9 +144,20 @@ class Opensheaf_Handler {
 	}
 
 	private function file( $method, $path, $full, $request ) {
-		$size   = filesize( $full );
-		$mtime  = filemtime( $full );
-		$etag   = '"' . substr( hash( 'sha256', $path . "\0" . $size . "\0" . $mtime ), 0, 32 ) . '"';
+		// The file opened once: its size, time and identity, and the bytes
+		// sent, are those of one file, even if an operation replaces it
+		// meanwhile.
+		$h  = @fopen( $full, 'rb' );
+		$st = false === $h ? false : fstat( $h );
+		if ( false === $st ) {
+			return $this->error( 404 );
+		}
+		$size  = $st['size'];
+		$mtime = $st['mtime'];
+		// Its digest when known; else its inode with its size and time: two
+		// versions written in one second are two files, never one tag.
+		$sha   = $this->store->digest( $path, $st );
+		$etag  = '"' . substr( null !== $sha ? $sha : hash( 'sha256', $path . "\0" . $size . "\0" . $mtime . "\0" . $st['ino'] . "\0" . $st['dev'] ), 0, 32 ) . '"';
 		$given  = $this->store->headers_for( $path );
 		$headers = $this->security( $path ) + $this->cors() + array(
 			'Content-Type'  => self::type( $path ),
@@ -160,6 +171,7 @@ class Opensheaf_Handler {
 		}
 
 		if ( isset( $request['if-none-match'] ) && self::etag_matches( $request['if-none-match'], $etag ) ) {
+			fclose( $h );
 			return array( 'status' => 304, 'headers' => $headers );
 		}
 
@@ -173,6 +185,7 @@ class Opensheaf_Handler {
 		if ( null !== $range ) {
 			$r = self::range( $range, $size );
 			if ( false === $r ) {
+				fclose( $h );
 				return array(
 					'status'  => 416,
 					'headers' => $headers + array( 'Content-Range' => "bytes */$size", 'Content-Length' => '0' ),
@@ -190,6 +203,7 @@ class Opensheaf_Handler {
 			'status'  => $status,
 			'headers' => $headers,
 			'file'    => 'HEAD' === $method ? null : $full,
+			'handle'  => 'HEAD' === $method ? self::closed( $h ) : $h,
 			'from'    => $from,
 			'length'  => $length,
 		);
@@ -291,6 +305,11 @@ class Opensheaf_Handler {
 	 * WordPress, a theme, a caching or optimising plugin) is discarded, so
 	 * that nothing rewrites the bytes.
 	 */
+	private static function closed( $h ) {
+		fclose( $h );
+		return null;
+	}
+
 	public static function send( $answer ) {
 		if ( ! defined( 'DONOTCACHEPAGE' ) ) {
 			define( 'DONOTCACHEPAGE', true );
@@ -311,7 +330,7 @@ class Opensheaf_Handler {
 		}
 		if ( ! empty( $answer['file'] ) ) {
 			@set_time_limit( 0 );
-			$h = fopen( $answer['file'], 'rb' );
+			$h = ! empty( $answer['handle'] ) ? $answer['handle'] : false;
 			if ( false !== $h ) {
 				fseek( $h, $answer['from'] );
 				$left = $answer['length'];

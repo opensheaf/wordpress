@@ -47,6 +47,30 @@ class Opensheaf_Auth {
 		}
 	}
 
+	/**
+	 * Revoke every application password the plugin confines: those made
+	 * for the Manager, and all of users whose only role is OpenSheaf
+	 * Manager. Called when the plugin is deactivated or removed, after
+	 * which nothing would confine them. Returns how many were revoked.
+	 */
+	public static function revoke_all() {
+		if ( ! class_exists( 'WP_Application_Passwords' ) ) {
+			return 0;
+		}
+		$n     = 0;
+		$users = get_users( array( 'meta_key' => WP_Application_Passwords::USERMETA_KEY_APPLICATION_PASSWORDS, 'fields' => 'all', 'blog_id' => 0 ) );
+		foreach ( $users as $user ) {
+			$only = array( Opensheaf_Plugin::ROLE ) === array_values( (array) $user->roles );
+			foreach ( WP_Application_Passwords::get_user_application_passwords( $user->ID ) as $item ) {
+				if ( $only || ( isset( $item['app_id'] ) && self::MANAGER_APP_ID === $item['app_id'] ) ) {
+					WP_Application_Passwords::delete_application_password( $user->ID, $item['uuid'] );
+					$n++;
+				}
+			}
+		}
+		return $n;
+	}
+
 	public static function remove_roles() {
 		remove_role( Opensheaf_Plugin::ROLE );
 		$admin = get_role( 'administrator' );

@@ -18,10 +18,14 @@ class Opensheaf_Error extends Exception {
 	/** @var string */
 	public $error_code;
 
-	public function __construct( $message, $status = 400, $error_code = 'opensheaf_error' ) {
+	/** @var array More for the client, sent with the error. */
+	public $data;
+
+	public function __construct( $message, $status = 400, $error_code = 'opensheaf_error', $data = array() ) {
 		parent::__construct( $message );
 		$this->status     = $status;
 		$this->error_code = $error_code;
+		$this->data       = $data;
 	}
 }
 
@@ -60,6 +64,21 @@ class Opensheaf_Paths {
 				|| preg_match( '/[\x00-\x1f\x7f\\\\]/', $segment ) ) {
 				throw new Opensheaf_Error( "an unsafe path: $shown", 400, 'opensheaf_bad_path' );
 			}
+		}
+		return $path;
+	}
+
+	/**
+	 * A path to be written: checked, and in NFC even where PHP lacks the
+	 * intl extension, which check() needs to see it. Without it only ASCII
+	 * names, NFC by construction, are written; the settings say why.
+	 *
+	 * @throws Opensheaf_Error
+	 */
+	public static function check_written( $path ) {
+		self::check( $path );
+		if ( ! class_exists( 'Normalizer' ) && preg_match( '/[^\x20-\x7e]/', $path ) ) {
+			throw new Opensheaf_Error( 'names other than ASCII need the intl extension of PHP on this site, to be checked to be in NFC: ' . self::shown( $path ), 400, 'opensheaf_bad_path' );
 		}
 		return $path;
 	}

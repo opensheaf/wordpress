@@ -25,6 +25,19 @@ class Opensheaf_Rest {
 		$this->plugin = $plugin;
 		add_action( 'rest_api_init', array( $this, 'routes' ) );
 		add_filter( 'rest_pre_serve_request', array( $this, 'serve_bytes' ), 20, 4 );
+		add_filter( 'rest_pre_dispatch', array( $this, 'no_jsonp' ), 5, 3 );
+	}
+
+	/**
+	 * No JSONP on the plugin's routes: a script tag reads it from any
+	 * origin, which the routes' CORS would refuse.
+	 */
+	public function no_jsonp( $result, $server, $request ) {
+		if ( null === $result && 0 === strpos( strtolower( $request->get_route() ), '/' . self::NS . '/' )
+			&& isset( $_GET['_jsonp'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification
+			return new WP_Error( 'opensheaf_no_jsonp', 'JSONP is not offered on these routes.', array( 'status' => 400 ) );
+		}
+		return $result;
 	}
 
 	public function routes() {
@@ -93,20 +106,23 @@ class Opensheaf_Rest {
 	}
 
 	private static function fail( Opensheaf_Error $e ) {
-		return new WP_Error( $e->error_code, $e->getMessage(), array( 'status' => $e->status ) );
+		return new WP_Error( $e->error_code, $e->getMessage(), array( 'status' => $e->status ) + (array) $e->data );
 	}
 
 	public function archive() {
 		try {
 			$store = $this->store();
 			$store->recover();
+			$files = $store->listing();
 			return rest_ensure_response(
 				array(
-					'revision'    => $store->revision(),
+					// The revision the files were listed at.
+					'revision'    => $store->listed_revision,
 					'base'        => $this->plugin->public_url(),
 					'storageRoot' => $store->storage_root(),
-					'maxPiece'    => self::max_piece(),
-					'files'       => $store->listing(),
+					'maxPiece'    => min( self::max_piece(), $store->limit( 'max_piece' ) ),
+					'maxPieces'   => $store->limit( 'max_pieces' ),
+					'files'       => $files,
 				)
 			);
 		} catch ( Opensheaf_Error $e ) {
@@ -183,14 +199,18 @@ class Opensheaf_Rest {
 
 	/**
 	 * The largest piece of a file, in bytes before base64, that a request
-	 * can carry here: a third below post_max_size, for base64 and JSON.
+	 * can carry here: a third below post_max_size, for base64 and JSON;
+	 * and an eighth of memory_limit, as the request is held several times
+	 * over (the body, its JSON, the bytes decoded) besides WordPress.
 	 */
 	public static function max_piece() {
-		$post = function_exists( 'wp_convert_hr_to_bytes' ) ? wp_convert_hr_to_bytes( (string) ini_get( 'post_max_size' ) ) : 0;
-		if ( $post <= 0 ) {
-			$post = 8 << 20;
-		}
-		return (int) max( 64 << 10, min( 16 << 20, floor( $post * 0.7 * 3 / 4 ) ) );
+		$bytes = function ( $name, $default ) {
+			$v = function_exists( 'wp_convert_hr_to_bytes' ) ? wp_convert_hr_to_bytes( (string) ini_get( $name ) ) : 0;
+			return $v > 0 ? $v : $default;
+		};
+		$post   = $bytes( 'post_max_size', 8 << 20 );
+		$memory = $bytes( 'memory_limit', PHP_INT_MAX );
+		return (int) max( 64 << 10, min( 16 << 20, floor( $post * 0.7 * 3 / 4 ), floor( $memory / 8 ) ) );
 	}
 }
 

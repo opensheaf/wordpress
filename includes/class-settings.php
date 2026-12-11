@@ -16,6 +16,15 @@ class Opensheaf_Settings {
 		add_action( 'admin_menu', array( $this, 'menu' ) );
 		add_action( 'admin_init', array( $this, 'register' ) );
 		add_action( 'admin_notices', array( $this, 'notices' ) );
+		add_filter( 'plugin_row_meta', array( $this, 'row_meta' ), 10, 2 );
+	}
+
+	/** On the plugins screen: what deactivating does to the Manager's passwords. */
+	public function row_meta( $meta, $file ) {
+		if ( Opensheaf_Plugin::$basename === $file ) {
+			$meta[] = 'Deactivating revokes the application passwords made for the OpenSheaf Manager; connect it again afterwards.';
+		}
+		return $meta;
 	}
 
 	public function menu() {
@@ -60,7 +69,7 @@ class Opensheaf_Settings {
 		}
 		$reserved   = Opensheaf_Plugin::RESERVED;
 		$reserved[] = strtolower( trim( rest_get_url_prefix(), '/' ) );
-		if ( in_array( explode( '/', $value )[0], $reserved, true ) ) {
+		if ( in_array( explode( '/', $value )[0], $reserved, true ) || false !== strpos( explode( '/', $value )[0], '.' ) ) {
 			add_settings_error( 'opensheaf_path', 'opensheaf_path', 'The path cannot start with a name of WordPress\'s own (' . esc_html( explode( '/', $value )[0] ) . ').' );
 			return get_option( 'opensheaf_path', 'archive' );
 		}
@@ -112,6 +121,9 @@ class Opensheaf_Settings {
 		$path = $this->plugin->path_problem();
 		if ( $path ) {
 			return $path . ' The archive is not served meanwhile.';
+		}
+		if ( ! class_exists( 'Normalizer' ) ) {
+			return 'PHP lacks the intl extension here: files whose names are not plain ASCII cannot be checked to be in NFC, and are refused. Ask the host to enable intl.';
 		}
 		$stuck = $this->plugin->store()->stuck();
 		if ( $stuck ) {

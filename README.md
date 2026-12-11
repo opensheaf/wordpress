@@ -52,9 +52,15 @@ published). The self-check is not written yet.
   left half done; a move found made is checked against the operation's
   digests, and an operation that cannot be finished is reported in the
   settings. An operation on an old revision is refused, and the Manager
-  carries it out again on the new state. Uploads are limited (a piece, the
-  bytes and files of an operation, the operations staged, the disk's free
-  space).
+  carries it out again on the new state; one applied already is answered
+  with the revision it made, and a piece sent again is taken as done, so
+  that a request whose answer was lost can be sent again. Uploads are
+  limited (a piece, by `post_max_size` and `memory_limit`; the pieces of a
+  request; the bytes, files and folders of an operation; the length and
+  depth of a path; the operations staged, of which the oldest left idle for
+  a quarter of an hour makes way; the disk's free space). A listing is
+  never of two states, and is in byte order of the paths. ETags are the
+  files' digests, and a file is sent from the one it was measured on.
 - **Keeps the Manager's password to its routes.** The routes need the
   capability `opensheaf_manage` (administrators, and the role *OpenSheaf
   Manager*). An application password made for the Manager, or held by a
@@ -62,13 +68,17 @@ published). The self-check is not written yet.
   XML-RPC included, except where the Manager finds that password and
   revokes it (that password alone, and by the method WordPress acts on,
   overrides included). The routes answer cross-origin requests from the
-  Manager's origin only.
+  Manager's origin only, and never as JSONP. Deactivating or removing the
+  plugin revokes those passwords, which nothing would confine any more.
 - **Keeps names apart as the file system cannot**: where it folds case or
   Unicode normalisation (macOS, Windows), a name of an operation that the
   disk holds under another name is refused, and a file is served under its
   own name only (`/archive/OCFL/...` is not `/archive/ocfl/...`).
+- **Without PHP's intl extension**, which checks names to be in NFC,
+  writes only names in ASCII, and says so in the settings.
 - **Refuses archive paths of WordPress's own** (`wp-json`, `wp-admin`,
-  ...), and an empty one.
+  `feed`, ..., and any first segment with a dot, such as `robots.txt`),
+  and an empty one.
 
 Open questions of the design found by the audit of 2026-12-11 (the default
 data folder on shared hosting, multisite, case-folding file systems,
@@ -103,6 +113,8 @@ there), `WordPressStorage` is tested against the plugin too; with
 `OPENSHEAF_MANAGER_DIR` also set to a clone of the Manager, an archive made
 by opensheaf-js is written to the site and the Manager's connection is
 tried against it (WordPress's approval page stood in for by its REST API).
+Last, `tests/deactivate.mjs` deactivates the plugin and checks that the
+Manager's passwords are revoked and the others kept.
 `WORKERS` sets Playground's PHP workers (1 by default).
 
 ## Licence
