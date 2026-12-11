@@ -220,7 +220,8 @@ class Opensheaf_Store {
 
 	/**
 	 * The storage root declared by the discovery document (section 3.1),
-	 * or null if there is none to be read.
+	 * without the final slash the schema gives it (`ocfl/` is `ocfl`), or
+	 * null if there is none to be read.
 	 */
 	public function storage_root() {
 		$full = $this->file( 'opensheaf.json' );
@@ -232,7 +233,7 @@ class Opensheaf_Store {
 			return null;
 		}
 		try {
-			return Opensheaf_Paths::check( $doc['storageRoot'] );
+			return Opensheaf_Paths::check( is_string( $doc['storageRoot'] ) ? rtrim( $doc['storageRoot'], '/' ) : $doc['storageRoot'] );
 		} catch ( Opensheaf_Error $e ) {
 			return null;
 		}

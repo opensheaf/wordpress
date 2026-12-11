@@ -121,13 +121,13 @@ test(
 	function () {
 		$s = store();
 		same( 0, $s->revision() );
-		$r = put( $s, array( 'opensheaf.json' => '{"storageRoot":"ocfl"}', 'ocfl/0=ocfl_1.1' => "ocfl_1.1\n", 'old.txt' => 'x' ) );
+		$r = put( $s, array( 'opensheaf.json' => '{"storageRoot":"ocfl/"}', 'ocfl/0=ocfl_1.1' => "ocfl_1.1\n", 'old.txt' => 'x' ) );
 		same( 1, $r['revision'] );
 		same( 1, $s->revision() );
 		same( 'ocfl', $s->storage_root() );
-		put( $s, array( 'opensheaf.json' => '{"storageRoot":"ocfl","v":2}' ), array( 'old.txt' ) );
+		put( $s, array( 'opensheaf.json' => '{"storageRoot":"ocfl/","v":2}' ), array( 'old.txt' ) );
 		same(
-			array( 'ocfl/0=ocfl_1.1' => "ocfl_1.1\n", 'opensheaf.json' => '{"storageRoot":"ocfl","v":2}' ),
+			array( 'ocfl/0=ocfl_1.1' => "ocfl_1.1\n", 'opensheaf.json' => '{"storageRoot":"ocfl/","v":2}' ),
 			contents( $s )
 		);
 		$list = $s->listing();
@@ -367,7 +367,7 @@ function handler() {
 	put(
 		$s,
 		array(
-			'opensheaf.json'           => '{"storageRoot":"ocfl"}',
+			'opensheaf.json'           => '{"storageRoot":"ocfl/"}',
 			'ocfl/o/v1/content/x.html' => '<script>alert(1)</script>',
 			'ocfl/o/v1/content/run.php' => '<?php echo 1;',
 			'ocfl/o/sheaf%3aab/f.pdf'  => '%PDF-1.7 0123456789',

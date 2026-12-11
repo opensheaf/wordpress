@@ -142,7 +142,7 @@ class Opensheaf_Settings {
 					<?php echo $ready ? '' : '<br><strong>' . esc_html( isset( $error ) && $error ? $error : 'not ready' ) . '</strong>'; ?></td></tr>
 				<?php if ( $ready ) : ?>
 				<tr><th>Revision</th><td><?php echo (int) $store->revision(); ?></td></tr>
-				<tr><th>Storage root</th><td><code><?php echo esc_html( (string) $store->storage_root() ); ?></code></td></tr>
+				<tr><th>Storage root</th><td><?php $root = $store->storage_root(); echo null === $root ? 'none: <code>opensheaf.json</code> is missing or names no valid <code>storageRoot</code>, so no file runs scripts' : '<code>' . esc_html( $root . '/' ) . '</code>'; ?></td></tr>
 				<?php endif; ?>
 			</table>
 
